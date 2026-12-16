@@ -211,6 +211,13 @@ api.interceptors.response.use(
   }
 )
 
+export const strategy349 = {
+  scan() { return api.get('/strategy-349/scan', { timeout: 50000 }) },
+  backtest(symbol, days) {
+    return api.get('/strategy-349/backtest', { params: { symbol, days }, timeout: 55000 })
+  }
+}
+
 export const riskControl = {
   // Account related
   getAccounts() {

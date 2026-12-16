@@ -361,6 +361,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f backend 
 | 变量 | 作用 |
 | --- | --- |
 | `START_MARKET_POLLER` | 控制当前进程是否启动行情轮询 |
+| `STRATEGY349_MARKET_SOURCE` | 349 监控和回测的行情源。默认 `binance`（币安 U 本位永续），可设为 `okx`（OKX USDT 永续） |
 | `START_POSITION_SYNC` | 控制当前进程是否启动仓位同步 |
 | `START_ANOMALY_MONITOR` | 控制当前进程是否启动异常扫描和新闻入库 |
 | `START_MARKET_INSIGHT_NOTIFIER` | 控制当前进程是否启动市场洞察钉钉告警 |
@@ -377,6 +378,12 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f backend 
 | `NEWS_SYMBOL_ALIAS_MAP` | 币种别名 JSON，用于提升匹配率 |
 | `NEWS_SYMBOL_OFFICIAL_FEEDS` | 币种到官方 RSS 的 JSON 映射 |
 | `NEWS_API_KEY` | CryptoPanic API Key，`NEWS_PROVIDER=auto` 或 `cryptopanic` 时可用 |
+
+### 349 行情源
+
+在后端所在环境的 `.env` 设置 `STRATEGY349_MARKET_SOURCE`。服务器可保留默认值 `binance`，本地无法直连币安时使用 `okx`。修改后重启本地后端或重新创建 Compose 的 `backend` 容器。网页顶部会显示后端选定的交易所。
+
+扫描和回测使用同一家交易所的公开 5 分钟 K 线，不需要 API 密钥。币安使用 `BTCUSDT` 这类合约代码，OKX 使用 `BTC-USDT-SWAP`。行情不可用时显示失败，不跨交易所补数据。该配置不影响持仓同步、市场洞察或 RSI 模块。原有 `MARKET_DATA_SOURCE` 仅用于持仓价格历史的来源标签。
 
 新闻归档接口示例:
 
