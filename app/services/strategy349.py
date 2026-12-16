@@ -5,6 +5,7 @@ from math import fsum
 from typing import List, Optional
 
 from app.services.strategy349_market import Candle, STEP, WARMUP
+from app.services.strategy349_trend import Alignment, macd, prior_atr
 
 LABELS = {"A": "均线回踩", "B": "背离反转", "C": "二次回踩"}
 WAIT = 3
@@ -29,19 +30,7 @@ class Signal:
     exit_at: Optional[int] = None
     exit_price: Optional[float] = None
     net_pct: Optional[float] = None
-
-
-def macd(bars):
-    fast = slow = bars[0].close
-    dea = 0.0
-    result = []
-    for b in bars:
-        fast += (b.close - fast) * 2 / 13
-        slow += (b.close - slow) * 2 / 27
-        dif = fast - slow
-        dea += (dif - dea) * 2 / 10
-        result.append((dif, dif - dea))
-    return result
+    alignment: Optional[int] = None
 
 
 def closed_index(bars, i, periods):
@@ -71,10 +60,7 @@ def setups(symbol: str, bars: List[Candle]):
         if not doji and max(lower, upper) < span * 0.45:
             continue
         prior = bars[i - 24 : i]
-        atr = (
-            fsum(max(bars[j].high, closes[j - 1]) - min(bars[j].low, closes[j - 1]) for j in range(i - 14, i))
-            / 14
-        )
+        atr = prior_atr(bars, i)
         if atr <= 0 or span < atr * 0.35:
             continue
         ma = fsum(closes[i - 98 : i + 1]) / 99
@@ -135,6 +121,77 @@ def setups(symbol: str, bars: List[Candle]):
                 )
 
 
+def continuation_setups(symbol, bars, trend):
+    """D、E 是独立研究形态，多空镜像。记录突破，最多等六根，只检查首次回测边界。"""
+    closes = [b.close for b in bars]
+    breakout = None
+    for i in range(WARMUP - WAIT - HOLD - 7, len(bars)):
+        b = bars[i]
+        end = b.time + STEP
+        d = trend.at(end)
+        if not d or b.volume <= 0:
+            breakout = None
+            continue
+        atr = prior_atr(bars, i)
+        if atr <= 0:
+            breakout = None
+            continue
+        side = "long" if d > 0 else "short"
+        extreme, trigger = (b.low, b.high) if d > 0 else (b.high, b.low)
+        stop = extreme - d * 0.1 * atr
+        reject = d * (b.close - b.open) > 0 and d * (b.close - extreme) >= 0.6 * (b.high - b.low)
+        if breakout:
+            j, direction, edge, height, tolerance = breakout
+            if direction != d or i - j > 6:
+                breakout = None
+            elif d * (extreme - edge) <= tolerance:
+                breakout = None
+                goal = edge + d * height
+                if (
+                    reject
+                    and abs(extreme - edge) <= tolerance
+                    and d * (b.close - edge) > 0
+                    and min(stop, goal) > 0
+                    and d * (goal - trigger) > 0
+                ):
+                    reason = f"放量突破 12 根区间，首次回测 {edge:.8g} 守住，区间高度 {height:.8g}"
+                    yield i, Signal(symbol, "E", side, end, trigger, stop, goal, reason)
+
+        box = bars[i - 12 : i]
+        high, low = max(x.high for x in box), min(x.low for x in box)
+        edge = high if d > 0 else low
+        if (
+            0 < high - low <= 3.5 * atr
+            and d * (b.close - edge) > 0
+            and b.volume >= 1.5 * fsum(x.volume for x in box) / 12
+        ):
+            breakout = (i, d, edge, high - low, 0.35 * atr)
+
+        # 回撤三根均量低于之前十二根，且有净逆向移动，再收回顺势一侧。
+        if (
+            not reject
+            or d * (closes[i - 1] - closes[i - 4]) >= 0
+            or 4 * fsum(x.volume for x in bars[i - 3 : i]) >= fsum(x.volume for x in bars[i - 15 : i - 3])
+        ):
+            continue
+        prior = bars[i - 24 : i]
+        goal = max(x.high for x in prior) if d > 0 else min(x.low for x in prior)
+        if min(stop, goal) <= 0 or d * (goal - trigger) <= 0:
+            continue
+        for n in (20, 60):
+            ma = fsum(closes[i - n + 1 : i + 1]) / n
+            old = fsum(closes[i - n - 2 : i - 2]) / n
+            if (
+                d * (ma - old) > 0
+                and abs(extreme - ma) <= 0.5 * atr
+                and d * (b.close - ma) > 0
+                and d * (closes[i - 4] - ma) > 0
+            ):
+                reason = f"1H、4H 同向，缩量{'回调' if d>0 else '反弹'}测试 MA{n} {ma:.8g} 后收回"
+                yield i, Signal(symbol, "D", side, end, trigger, stop, goal, reason)
+                break
+
+
 def follow(signal: Signal, future: List[Candle]) -> Signal:
     """先确认再在下一根开盘模拟成交。单根同时触及止盈止损时，按止损计算。"""
     s = signal
@@ -179,9 +236,10 @@ def follow(signal: Signal, future: List[Candle]) -> Signal:
     return s
 
 
-def analyze(symbol: str, bars: List[Candle]) -> List[Signal]:
+def simulate(bars, candidates, trend):
     signals = []
-    for i, s in setups(symbol, bars):
+    for i, s in candidates:
+        s.alignment = trend.at(s.formed_at)
         signals.append(follow(s, bars[i + 1 : i + 1 + WAIT + HOLD]))
     # 同币种先确认者优先，持有期内不叠加。排序只依赖确认时刻，不依赖未来收益。
     free_at = 0
@@ -193,6 +251,23 @@ def analyze(symbol: str, bars: List[Candle]) -> List[Signal]:
             free_at = s.exit_at or bars[-1].time + STEP + 1
         if s.formed_at >= bars[WARMUP].time + STEP:
             result.append(s)
+    return result
+
+
+def analyze(symbol: str, bars: List[Candle], frames=None) -> List[Signal]:
+    trend = Alignment(frames or {})
+    return simulate(bars, setups(symbol, bars), trend)
+
+
+def compare_strategies(symbol, bars, trend):
+    # 原版和两个扩展各自去重，避免新形态改变 A/B/C 历史结果。
+    result = {"ABC": simulate(bars, setups(symbol, bars), trend)}
+    if trend.at(bars[-1].time + STEP) is not None:
+        candidates = {"D": [], "E": []}
+        for i, signal in continuation_setups(symbol, bars, trend):
+            candidates[signal.kind].append((i, signal))
+        for kind, entries in candidates.items():
+            result[kind] = simulate(bars, entries, trend)
     return result
 
 
@@ -214,17 +289,25 @@ def metrics(trades):
     )
 
 
-def backtest(symbol, bars):
-    signals = analyze(symbol, bars)
+def summarize(signals):
     trades = [s for s in signals if s.net_pct is not None]
+    return dict(
+        total=metrics(trades),
+        pending=sum(s.status in ("confirmed", "tracking", "waiting") for s in signals),
+        trades=[asdict(s) for s in reversed(trades)],
+    )
+
+
+def backtest(symbol, bars, frames=None):
+    strategies = compare_strategies(symbol, bars, Alignment(frames or {}))
+    signals = strategies.pop("ABC")
     return dict(
         symbol=symbol,
         start=bars[WARMUP].time,
         end=bars[-1].time + STEP,
         fee_pct=100 * FEE,
         slippage_pct=100 * SLIPPAGE,
-        total=metrics(trades),
-        pending=sum(s.status in ("confirmed", "tracking", "waiting") for s in signals),
-        groups={k: metrics([s for s in trades if s.kind == k]) for k in LABELS},
-        trades=[asdict(s) for s in reversed(trades)],
+        **summarize(signals),
+        groups={k: metrics([s for s in signals if s.kind == k and s.net_pct is not None]) for k in LABELS},
+        experiments={k: summarize(v) for k, v in strategies.items()},
     )

@@ -128,6 +128,7 @@ async def test_partial_failure_and_rollover(monkeypatch):
     monkeypatch.setattr(market.okx_candles, "symbols", ["BTC", "BAD"])
     monkeypatch.setattr(service, "closed_at", lambda: end)
     monkeypatch.setattr(market.okx_candles, "load", fake_load)
+    monkeypatch.setattr(market.okx_candles, "context", fake_context)
     first = await instance.scan()
     assert first["failed"] == ["BAD"] and len(first["markets"]) == 1
     assert await instance.scan() == first and len(calls) == 2
@@ -221,6 +222,7 @@ async def test_scan_and_backtest_share_source_and_never_reuse_other_market(monke
     for feed in (market.binance_candles, market.okx_candles):
         monkeypatch.setattr(feed, "symbols", feed.symbols[:1])
         monkeypatch.setattr(feed, "load", fake_load)
+        monkeypatch.setattr(feed, "context", fake_context)
     for source, symbol in [("binance", "BTCUSDT"), ("okx", "BTC-USDT-SWAP")]:
         monkeypatch.setenv("STRATEGY349_MARKET_SOURCE", source.upper())
         scan = await instance.scan()
@@ -243,3 +245,139 @@ def test_invalid_market_source_does_not_guess(monkeypatch):
         response = client.get("/strategy-349/" + path)
         assert response.status_code == 503
         assert "STRATEGY349_MARKET_SOURCE" in response.json()["detail"]
+
+
+def frame_bars(step, end, d=1):
+    return [
+        Candle(end // step * step + (i - 150) * step, p, p + 1, p - 1, p, 1)
+        for i in range(150)
+        for p in [200 + i * d]
+    ]
+
+
+async def fake_context(client, symbol, end, days):
+    steps = (
+        (market.HOUR, market.FOUR_HOURS, market.UTC_DAY) if days == 1 else (market.HOUR, market.FOUR_HOURS)
+    )
+    return {k: frame_bars(k, end) for k in steps}
+
+
+@pytest.mark.parametrize("d", [-1, 0, 1])
+def test_trend_without_new_setup_and_missing_frame(d):
+    from app.services.strategy349_trend import overview
+
+    bars = [bar(i, p, p + 1, p - 1, p) for i in range(888) for p in [1000 + i * d]]
+    frames = {k: frame_bars(k, 888 * STEP, d) for k in (market.HOUR, market.FOUR_HOURS, market.UTC_DAY)}
+    snapshot = service.snapshot("BTC", bars, frames)
+    assert not snapshot["signals"]
+    assert snapshot["alignment"] == snapshot["trend"]["direction"] == d
+    assert snapshot["trend"]["score"] == 100 * d
+    assert snapshot["trend"]["frames"]["4H"]["end"] == 864 * STEP
+    frames.pop(market.UTC_DAY)
+    assert overview(bars, frames) is None
+    frames.pop(market.HOUR)
+    partial = service.snapshot("BTC", bars, frames)
+    assert partial["alignment"] is None and partial["trend"] is None
+
+
+def test_no_future_4h_close_changes_history():
+    from app.services.strategy349_trend import Alignment, aggregate
+
+    end = market.FOUR_HOURS * 200
+    frames = {k: frame_bars(k, end, -1) for k in (market.HOUR, market.FOUR_HOURS)}
+    assert Alignment(frames).at(end) == -1
+    frames[market.FOUR_HOURS][-1] = frames[market.FOUR_HOURS][-1]._replace(close=400)
+    assert Alignment(frames).at(end - STEP) == -1
+    assert Alignment(frames).at(end) == 0
+    assert aggregate([bar(i) for i in range(1, 8)], 3) == [bar(3, v=30)]
+
+
+def mirror(bars, d):
+    return (
+        bars
+        if d == 1
+        else [Candle(b.time, 200 - b.open, 200 - b.low, 200 - b.high, 200 - b.close, b.volume) for b in bars]
+    )
+
+
+@pytest.mark.parametrize("d", [-1, 1])
+def test_d_pullback_volume_and_independent_backtest(d):
+    from app.services.strategy349_trend import Alignment
+
+    bars = [bar(i) for i in range(WARMUP + 1)]
+    bars[-16] = bar(WARMUP - 15, 100, 109, 99, 100)
+    bars[-5] = bar(WARMUP - 4, 100, 104, 99, 103)
+    for j in range(3):
+        bars[-4 + j] = bar(WARMUP - 3 + j, 102, 103, 100, 102 - j * 0.4, 5)
+    bars[-1] = bar(WARMUP, 100.4, 102, 100, 101.9)
+    end = (WARMUP + 3) * STEP
+    frames = {k: frame_bars(k, end, d) for k in (market.HOUR, market.FOUR_HOURS)}
+
+    def candidates():
+        return [
+            s for i, s in engine.continuation_setups("BTC", mirror(bars, d), Alignment(frames)) if i == WARMUP
+        ]
+
+    assert [s.kind for s in candidates()] == ["D"]
+    bars[-2] = bars[-2]._replace(volume=20)
+    assert not candidates()
+    bars[-2] = bars[-2]._replace(volume=5)
+    bars.extend([bar(WARMUP + 1, 102, 104, 101, 103), bar(WARMUP + 2, 103, 110, 102, 109)])
+    result = backtest("BTC", mirror(bars, d), frames)
+    assert result["experiments"]["D"]["trades"][0]["status"] == "target"
+    assert result["experiments"]["E"]["total"]["count"] == 0
+    assert result["total"] == backtest("BTC", mirror(bars, d))["total"]
+
+
+@pytest.mark.parametrize("d", [-1, 1])
+def test_e_only_first_retest_after_volume_break(d):
+    from app.services.strategy349_trend import Alignment
+
+    bars = [bar(i) for i in range(WARMUP - 1)]
+    bars += [bar(WARMUP - 1, 100, 102, 100, 101.8, 15), bar(WARMUP, 101.2, 102, 101, 101.9)]
+    frames = {k: frame_bars(k, (WARMUP + 2) * STEP, d) for k in (market.HOUR, market.FOUR_HOURS)}
+
+    def candidates():
+        return [
+            s
+            for i, s in engine.continuation_setups("BTC", mirror(bars, d), Alignment(frames))
+            if s.kind == "E"
+        ]
+
+    assert candidates()[0].target == 100 + 3 * d
+    bars[-2] = bars[-2]._replace(volume=14)
+    assert not candidates()
+    bars[-2] = bars[-2]._replace(volume=15)
+    bars[-1] = bar(WARMUP, 101.8, 102, 100, 100.8)
+    bars.append(bar(WARMUP + 1, 101.2, 102, 101, 101.9))
+    assert not candidates()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["okx", "binance"])
+async def test_high_timeframes_align_and_cache(source):
+    end = 5001 * STEP
+    calls = []
+
+    def handler(request):
+        p = request.url.params
+        interval = p.get("bar") or p.get("interval")
+        calls.append(interval)
+        step = next(k for k, v in market.INTERVALS.items() if interval in v)
+        cutoff = end // step * step
+        rows = [
+            [i, 100, 101, 99, 100, 1, i + step - 1 if source == "binance" else 1, 0, "1"]
+            for i in range(cutoff - 150 * step, cutoff, step)
+        ]
+        if source == "binance":
+            assert int(p["endTime"]) == cutoff - 1 and int(p["startTime"]) == rows[0][0]
+            return httpx.Response(200, json=rows)
+        assert int(p["after"]) == cutoff
+        return httpx.Response(200, json=dict(code="0", data=rows[::-1]))
+
+    feed = market.CandleFeed(source, "", 300)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        frames = await feed.context(client, "BTC", end, 1)
+        assert len(frames) == 3
+        assert await feed.context(client, "BTC", end + STEP, 1) == frames
+        assert sorted(calls) == sorted(["1H", "4H", "1Dutc"] if source == "okx" else ["1h", "4h", "1d"])
