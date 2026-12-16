@@ -444,3 +444,72 @@ def test_filtered_candidate_frees_slot_without_mutating_original(monkeypatch):
     assert [x["status"] for x in rows] == ["filtered", "target"]
     assert rows[0]["reference"] == 101.9 and rows[0]["reward_pct"] < 0
     assert rows[1]["entry"] == guarded["trades"][0]["entry"]
+
+
+@pytest.mark.parametrize("d", [1, -1])
+def test_trailing_tightens_on_close_never_retroactively(d):
+    # 第一根持仓 K 线最低价已穿过新止损。新止损不能回溯成交。
+    future = [
+        bar(0, 100, 103, 99, 102),
+        bar(1, 102, 110, 98, 109),
+        bar(2, 109, 113, 108, 112),
+        bar(3, 112, 113, 107, 108),
+        bar(4, 104, 108, 102, 107),
+    ]
+
+    def run(n):
+        s = signal("long" if d == 1 else "short")
+        s.target = 100 + d * 20
+        return follow(s, mirror(future[:n], d), exit_rule="protect")
+
+    assert run(2).status == "tracking" and run(2).trailing_stop == 100 + 3 * d
+    assert run(3).trailing_stop == run(4).trailing_stop == 100 + 6 * d
+    done = run(5)
+    assert done.status == "trailing" and done.held == 4
+    assert done.exit_price == 100 + 4 * d and done.stop == 100 - d * 4
+
+
+@pytest.mark.parametrize("d", [1, -1])
+def test_extension_is_known_before_time_exit_and_expires_at_three_hours(d):
+    side = "long" if d == 1 else "short"
+    bars = [bar(0, 100, 103, 99, 102)] + [bar(i, 102, 105, 101, 104) for i in range(1, 37)]
+    bars[12] = bar(12, 104, 105, 100, 101)
+    assert follow(signal(side), mirror(bars, d)).held == 12
+    extended = follow(signal(side), mirror(bars, d), exit_rule="extend")
+    assert extended.status == "timeout" and extended.held == 36
+    assert extended.exit_at == 37 * STEP
+    bars[11] = bar(11, 104, 105, 101, 102.05)
+    bars[12] = bar(12, 102, 105, 101, 104)
+    # 第 11 根毛浮盈很小，扣费为负。第 12 根即使大幅反弹，也不再取消退出。
+    assert follow(signal(side), mirror(bars, d), exit_rule="extend").held == 12
+
+
+def test_runner_keeps_entry_gate_and_removes_target_only_after_entry():
+    cross = bar(0, 100, 103, 99, 102)
+    assert follow(signal(), [bar(0, 100, 109, 99, 102)], exit_rule="runner").status == "missed"
+    assert follow(signal(), [cross, bar(1, 109, 110, 108, 109)], exit_rule="runner").status == "gap"
+    bars = [cross, bar(1, 102, 111, 101, 110), bar(2, 110, 111, 103, 104)]
+    assert follow(signal(), bars, exit_rule="protect").status == "target"
+    runner = follow(signal(), bars, exit_rule="runner")
+    assert runner.status == "trailing" and runner.exit_price == 104 and runner.target == 108
+    assert engine.metrics([runner])["trailing_count"] == 1
+    assert engine.metrics([runner])["avg_minutes"] == 10
+
+
+def test_live_only_uses_fixed_exit_and_backtest_is_independent(monkeypatch):
+    bars = [bar(i) for i in range(WARMUP + 1)]
+    bars.append(bar(WARMUP + 1, 100, 103, 99, 102))
+    bars.extend(bar(i, 102, 105, 101, 104) for i in range(WARMUP + 2, WARMUP + 15))
+    s = signal()
+    s.formed_at = (WARMUP + 1) * STEP
+    monkeypatch.setattr(engine, "setups", lambda *args: [(WARMUP, s)])
+    result = backtest("BTC", bars)
+    assert result["trades"][0]["held"] == 12
+    assert result["exits"]["extend"]["pending"] == 1
+    assert result["exits"]["runner"]["total"]["count"] == 0
+    snap = service.snapshot("BTC", bars[: WARMUP + 4], {})
+    row = snap["profiles"]["cost"][0]
+    assert row["held"] == 2 and row["status"] == "tracking"
+    assert row["close_net_pct"] == row["best_close_pct"] == engine.net_return(1, 102, 104)
+    assert service.snapshot("BTC", bars, {})["signals"][0]["status"] == "timeout"
+    assert s.status == "waiting"

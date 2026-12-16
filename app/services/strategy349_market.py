@@ -163,7 +163,8 @@ class CandleFeed:
                 cached = self._frames[key]
                 if cached[-1].time + step == cutoff:
                     return cached
-            count = 150 if days == 1 else 25 + days * UTC_DAY // step
+            # 23 根计算均线与斜率，额外覆盖最多 36 根持仓、确认和突破回看。
+            count = 150 if days == 1 else 28 + days * UTC_DAY // step
             bars = await self._series(client, symbol, cutoff, count, step)
             if days == 1:
                 self._frames[key] = bars

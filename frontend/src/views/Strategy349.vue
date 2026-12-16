@@ -118,6 +118,14 @@
               <div><span>保本退出价</span><strong>{{ price(selected.breakeven) }}</strong></div>
               <div><span>扣费后盈亏比</span><strong>{{ selected.net_rr.toFixed(2) }} : 1</strong></div>
             </div>
+            <div v-if="selected.status === 'tracking' && selected.close_net_pct != null" class="holding">
+              <div class="toolbar">
+                <span>收盘净浮盈亏</span><strong :class="tone(selected.close_net_pct)">{{ precise(selected.close_net_pct) }}</strong>
+              </div>
+              <p>持仓后最高收盘净收益 {{ precise(selected.best_close_pct) }} · 已持有 {{ selected.held * 5 }} 分钟</p>
+              <el-progress :percentage="Math.round(selected.held * 100 / 12)" :show-text="false" :stroke-width="5" />
+              <p>若未触及止损或目标，{{ shortTime(selected.confirmed_at + 3600000) }} 到时退出。</p>
+            </div>
             <p v-if="selected.confirmed_at">确认于 {{ stamp(selected.confirmed_at) }}</p>
             <p v-if="selected.status === 'waiting'">等待 {{ shortTime(selected.formed_at + 900000) }} 前（含）收盘{{ selected.side === 'long' ? '高于' : '低于' }} {{ price(selected.trigger) }}。</p>
             <p v-if="selected.net_pct != null">模拟净收益 {{ precise(selected.net_pct) }} · {{ shortTime(selected.exit_at) }} 结束</p>
@@ -147,12 +155,12 @@
           </div>
         </div>
         <p>按 1 倍名义敞口复利模拟，各组内同币种不叠仓。单边手续费 0.05% + 滑点 0.02%，未计资金费。仅统计已结束交易。</p>
-        <p>形态形成后 3 根内收盘突破，下一根开盘模拟成交。先碰止损或目标即退出，同根双触按止损，满 12 根按收盘退出。</p>
+        <p>形态形成后 3 根内收盘突破，下一根开盘模拟成交。同根双触按止损。退出实验仅用于回测，监控沿用原版 60 分钟。</p>
         <el-alert v-if="testError" :title="testError" type="error" :closable="false" />
       </article>
       <template v-if="result">
         <article class="panel">
-          <h2>独立回测对比 <small>{{ modes[mode] }}</small></h2>
+          <h2>独立回测对比 <small>{{ modes[mode] }} · {{ exitNames[exitRule] }}</small></h2>
           <p>原版 A/B/C、实验 D、实验 E 分别模拟，可能同时持仓，收益不可直接相加。点击行查看对应明细。</p>
           <el-table :data="comparison" row-key="code" highlight-current-row :current-row-key="experiment" @row-click="row => experiment = row.code">
             <el-table-column prop="name" label="策略" min-width="155" />
@@ -162,15 +170,48 @@
             </el-table-column>
           </el-table>
         </article>
+        <article class="panel exit-panel">
+          <h2>退出方式对比 <small>{{ strategyNames[experiment] }} · {{ modes[mode] }}</small></h2>
+          <el-table :data="exitComparison" row-key="code" highlight-current-row :current-row-key="exitRule"
+            @row-click="row => exitRule = row.code">
+            <el-table-column label="退出方式" width="146" fixed>
+              <template #default="{ row }">
+                <el-button link :type="row.code === exitRule ? 'primary' : 'default'" @click.stop="exitRule = row.code">{{ row.name }}</el-button>
+              </template>
+            </el-table-column>
+            <el-table-column prop="count" label="笔数" width="72" />
+            <el-table-column label="每笔净收益" min-width="108">
+              <template #default="{ row }"><strong :class="tone(row.mean_pct)">{{ precise(row.mean_pct) }}</strong></template>
+            </el-table-column>
+            <el-table-column label="净胜率" min-width="88"><template #default="{ row }">{{ percent(row.win_pct) }}</template></el-table-column>
+            <el-table-column label="平均盈利" min-width="96"><template #default="{ row }">{{ precise(row.avg_win_pct) }}</template></el-table-column>
+            <el-table-column label="平均亏损" min-width="96"><template #default="{ row }">{{ precise(row.avg_loss_pct) }}</template></el-table-column>
+            <el-table-column label="平均持有" min-width="100"><template #default="{ row }">{{ row.avg_minutes == null ? '—' : row.avg_minutes.toFixed(1) + ' 分' }}</template></el-table-column>
+            <el-table-column label="最大回撤" min-width="96"><template #default="{ row }">{{ percent(row.drawdown_pct) }}</template></el-table-column>
+            <el-table-column label="同笔净差" min-width="116">
+              <template #default="{ row }">
+                <span v-if="row.code === 'fixed'">基准</span>
+                <span v-else-if="row.paired" :class="tone(row.delta)">{{ signedDelta(row.delta) }}</span>
+                <span v-else>—</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <div class="notice">
+            <strong>{{ exitNames[exitRule] }}</strong> · {{ exitHints[exitRule] }}
+            <p v-if="exitRule !== 'fixed'">实际超过 60 分钟 {{ report.total.extended_count }} 笔，移动止损退出 {{ report.total.trailing_count }} 笔。与原版有 {{ currentExit.paired }} 笔相同入场且均已结束。</p>
+          </div>
+          <p>点击退出方式联动下方明细。各方案独立处理持仓冲突，交易笔数可能不同。同笔净差仅比较两边完全相同入场的每笔净收益，单位为百分点。</p>
+        </article>
         <article class="panel">
-          <h2>{{ strategyNames[experiment] }} <small>入场过滤对比 · 点击切换</small></h2>
+          <h2>{{ strategyNames[experiment] }} <small>{{ exitNames[exitRule] }} · 入场过滤对比</small></h2>
           <div class="modes">
             <button v-for="item in modeComparison" :key="item.key" :aria-pressed="item.key === mode"
               class="mode-card" @click="mode = item.key">
               <span>{{ modes[item.key] }} · {{ item.total.count }} 笔</span>
               <strong :class="tone(item.total.mean_pct)">{{ precise(item.total.mean_pct) }} <small>每笔净收益</small></strong>
               <span>平均毛收益 {{ precise(item.total.gross_pct) }} · 成本 {{ precise(item.total.cost_pct) }}</span>
-              <span>触及目标 {{ item.total.target_count }} 笔，扣费后未盈利 {{ item.total.target_nonpositive }} 笔</span>
+              <span v-if="exitRule === 'runner'">移动止损退出 {{ item.total.trailing_count }} 笔 · 超过 60 分钟 {{ item.total.extended_count }} 笔</span>
+              <span v-else>触及目标 {{ item.total.target_count }} 笔，扣费后未盈利 {{ item.total.target_nonpositive }} 笔</span>
             </button>
           </div>
           <p v-if="mode !== 'base'">{{ rejectionText }}。按候选首次未通过的原因计数，含尚未确认的形态。各档独立判断持仓冲突。</p>
@@ -196,14 +237,15 @@
           </el-table>
         </article>
         <article class="panel">
-          <h2>交易明细</h2>
+          <h2>交易明细 <small>{{ strategyNames[experiment] }} · {{ modes[mode] }} · {{ exitNames[exitRule] }}</small></h2>
           <el-table :data="report.trades" max-height="420" empty-text="区间内无已结束交易">
-            <el-table-column type="expand"><template #default="{ row }"><p>{{ stamp(row.formed_at) }} · {{ row.reason }} · 止损 {{ price(row.stop) }} · 目标 {{ price(row.target) }} · 毛收益 {{ precise(row.gross_pct) }} · 成本 {{ precise(row.cost_pct) }}</p></template></el-table-column>
+            <el-table-column type="expand"><template #default="{ row }"><p>{{ stamp(row.formed_at) }} · {{ row.reason }} · 初始止损 {{ price(row.stop) }}<span v-if="row.trailing_stop != null"> · 最后移动止损 {{ price(row.trailing_stop) }}</span> · {{ exitRule === 'runner' ? '入场参考目标' : '目标' }} {{ price(row.target) }} · 毛收益 {{ precise(row.gross_pct) }} · 成本 {{ precise(row.cost_pct) }}</p></template></el-table-column>
             <el-table-column label="确认 / 入场" min-width="130"><template #default="{ row }">{{ shortTime(row.confirmed_at) }}</template></el-table-column>
             <el-table-column label="战法" min-width="130"><template #default="{ row }">{{ kinds[row.kind] }} · {{ direction(row) }}</template></el-table-column>
             <el-table-column label="形成时" min-width="88"><template #default="{ row }">{{ relation(row) }}</template></el-table-column>
             <el-table-column label="入场价"><template #default="{ row }">{{ price(row.entry) }}</template></el-table-column>
             <el-table-column label="结束时间" min-width="130"><template #default="{ row }">{{ shortTime(row.exit_at) }}</template></el-table-column>
+            <el-table-column label="持有时间" width="96"><template #default="{ row }">{{ row.held * 5 }} 分</template></el-table-column>
             <el-table-column label="退出价"><template #default="{ row }">{{ price(row.exit_price) }}</template></el-table-column>
             <el-table-column label="原因" min-width="116"><template #default="{ row }">{{ outcome(row) }}</template></el-table-column>
             <el-table-column label="净收益" min-width="100"><template #default="{ row }"><span :class="tone(row.net_pct)">{{ precise(row.net_pct) }}</span></template></el-table-column>
@@ -231,7 +273,11 @@
         <h3>入场过滤</h3>
         <p>原始对照保留旧版。默认“覆盖成本”要求目标收益扣除入场和退出两端的手续费、滑点后大于零。依次检查形态突破位、确认收盘价和模拟入场开盘价，任一不满足就跳过，已过滤形态可单独复盘。</p>
         <p>“顺势 + 净盈亏比 ≥ 1”还要求形成时的 1H、4H 与形态方向一致，且目标净空间至少等于含成本的止损风险。各档独立模拟，过滤不占用持仓。触及目标按价格判断，胜负以扣费后收益判断。</p>
-        <h3>确认与退出</h3><p>A、C 目标取此前 24 根最高或最低价。止损放在信号极值外 0.1 ATR。后续 3 根收盘突破信号高低点才确认，提前触及止损或目标就取消。下一根开盘越过止损或目标则跳过。持有最多 12 根，同币种按确认顺序保留首笔。</p>
+        <h3>确认与退出</h3><p>A、C 目标取此前 24 根最高或最低价。止损放在信号极值外 0.1 ATR。后续 3 根收盘突破信号高低点才确认，提前触及止损或目标就取消。下一根开盘越过止损或目标则跳过。原版持有最多 12 根，同币种按确认顺序保留首笔。</p>
+        <h3>退出实验 · 仅限回测</h3>
+        <p>延长盈利仓在持有第 11 根收盘后检查扣费浮盈，若为正，持仓上限延至 36 根，否则第 12 根按收盘退出。止损和目标仍有效。</p>
+        <p>移动止损保留 12 根上限和原目标。收盘净浮盈达到初始止损风险后，止损跟随最有利的收盘价，距离为入场价与初始止损价之差。止损至少移至扣费保本价，只收紧，下一根开始生效。跳空穿过止损按不利开盘价模拟。</p>
+        <p>趋势跟踪同时使用延长和移动止损，成交后取消固定目标。原目标仍参与形态确认、跳空和入场过滤。四种方式独立回放，仅统计区间内已结束的交易。</p>
         <p>净盈亏比按待确认突破价、新确认收盘价或模拟成交价计算，含双边手续费和滑点。页面不读取账户，不下单。</p>
       </div>
     </el-drawer>
@@ -262,8 +308,17 @@ const modeHints = {
 const reasons = { cost: '成本未覆盖', trend: '未顺势', ratio: '净盈亏比不足', missing: '趋势数据不足' }
 const stages = { trigger: '突破位', close: '确认收盘价', open: '模拟开盘价' }
 const mode = ref('cost')
+const exitRule = ref('fixed')
+const exitNames = { fixed: '原版 60 分钟', extend: '延长盈利仓', protect: '移动止损', runner: '趋势跟踪' }
+const exitHints = {
+  fixed: '保留结构止损和固定目标，最多持有 12 根。与监控一致。',
+  extend: '第 11 根收盘净浮盈为正时，最长持有 36 根。止损与目标不变。',
+  protect: '收盘净浮盈达到初始止损风险后，从下一根开始收紧止损。保留原目标与 60 分钟上限。',
+  runner: '取消成交后的固定止盈，使用移动止损。第 11 根收盘有净浮盈时，最长持有 36 根。'
+}
+const signedDelta = v => (v > 0 ? '+' : '') + v.toFixed(3)
 const status = { confirmed: '新确认', waiting: '待确认', tracking: '跟踪中', invalid: '已失效', missed: '提前达标',
-  expired: '已过期', gap: '跳空跳过', stop: '止损', target: '触及目标', timeout: '到时退出' }
+  expired: '已过期', gap: '跳空跳过', stop: '止损', target: '触及目标', trailing: '移动止损', timeout: '到时退出' }
 const outcome = row => {
   if (row.blocked) return reasons[row.blocked]
   if (row.status === 'target' && row.net_pct <= 0) return '达标未盈利'
@@ -345,11 +400,35 @@ const days = ref(7)
 const result = shallowRef(null)
 const sourceLabel = computed(() => sources[scan.value?.source] || (loading.value ? '正在获取行情源' : '行情源不可用'))
 const testError = ref('')
-const profile = key => key === 'base' ? result.value : result.value.profiles[key]
+function profile(key, rule = exitRule.value) {
+  const dataset = rule === 'fixed' ? result.value : result.value.exits[rule]
+  return key === 'base' ? dataset : dataset.profiles[key]
+}
 const groups = computed(() => Object.entries(profile(mode.value).groups).map(([code, data]) => ({ ...data, name: code + ' · ' + kinds[code] })))
 watch([days, testSymbol], () => { result.value = null; testError.value = '' }, { flush: 'sync' })
 const experiment = ref('ABC')
-const groupReport = (key, code) => code === 'ABC' ? profile(key) : profile(key).experiments[code]
+function groupReport(key, code, rule = exitRule.value) {
+  const data = profile(key, rule)
+  return code === 'ABC' ? data : data.experiments[code]
+}
+const entryKey = t => [t.symbol, t.kind, t.side, t.formed_at, t.confirmed_at, t.entry].join('/')
+const exitComparison = computed(() => {
+  const base = groupReport(mode.value, experiment.value, 'fixed')
+  const netByEntry = new Map(base.trades.map(t => [entryKey(t), t.net_pct]))
+  return Object.entries(exitNames).map(([code, name]) => {
+    const data = groupReport(mode.value, experiment.value, code)
+    let paired = 0
+    let diff = 0
+    for (const trade of data.trades) {
+      const original = netByEntry.get(entryKey(trade))
+      if (original == null) continue
+      paired++
+      diff += trade.net_pct - original
+    }
+    return { code, name, ...data.total, paired, delta: paired ? diff / paired : null }
+  })
+})
+const currentExit = computed(() => exitComparison.value.find(row => row.code === exitRule.value))
 const report = computed(() => groupReport(mode.value, experiment.value))
 const modeComparison = computed(() => Object.keys(modes).map(key => ({ key, total: groupReport(key, experiment.value).total })))
 const rejectionText = computed(() => {
@@ -360,6 +439,7 @@ const comparison = computed(() => Object.entries(strategyNames).map(([code, name
   name, code, ...groupReport(mode.value, code).total
 })))
 function openTest(s, code) {
+  exitRule.value = 'fixed'
   experiment.value = ['D', 'E'].includes(code) ? code : 'ABC'
   tab.value = 'test'
   testSymbol.value = s
@@ -372,8 +452,8 @@ async function runTest() {
   testError.value = ''
   try {
     const data = await strategy349.backtest(testSymbol.value, days.value)
-    if (!data.profiles?.cost?.experiments?.D || !data.profiles?.strict?.experiments?.E) {
-      testError.value = '当前接口尚未提供入场过滤对比，请确认后端版本'
+    if (!data.exits?.extend || !data.exits?.protect || !data.exits?.runner) {
+      testError.value = '当前接口尚未提供退出实验，请确认后端版本'
       return
     }
     result.value = data
@@ -446,6 +526,8 @@ small { margin-left: 8px; }
 .stats b { display: block; margin-top: 8px; font-size: 25px; }
 .notice { background: #e5eef9; border-radius: 8px; color: #31557b; padding: 12px 16px; font-size: 14px; }
 .detail { display: grid; grid-template-columns: minmax(0,1fr) minmax(265px,28%); gap: 22px; }
+.holding { padding: 12px; background: #f3f7fc; border-radius: 8px; display: grid; gap: 5px; font-size: 14px; }
+.exit-panel .notice p { margin-top: 4px; color: inherit; }
 .detail aside { display: flex; flex-direction: column; align-items: stretch; gap: 14px; }
 .levels { grid-template-columns: repeat(2,minmax(0,1fr)); }
 .levels strong { display: block; }
