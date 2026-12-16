@@ -1,4 +1,4 @@
-<template><div ref="host" class="chart" aria-label="5 分钟 K 线与 MA99 均线"></div></template>
+<template><div ref="host" class="chart" aria-label="5 分钟 K 线与 MA20、MA60、MA99 均线"></div></template>
 
 <script setup>
 import { onMounted, onUnmounted, ref, watch } from 'vue'
@@ -17,7 +17,8 @@ function draw() {
   const lines = s ? [['突破', s.trigger, '#377ade'], ['目标', s.target, '#008569'], ['止损', s.stop, '#c03c4d']] : []
   chart.setOption({
     animation: false,
-    grid: { top: 22, bottom: 54, left: 8, right: 12, containLabel: true },
+    legend: { data: ['MA20', 'MA60', 'MA99'], top: 0 },
+    grid: { top: 38, bottom: 54, left: 8, right: 12, containLabel: true },
     tooltip: { trigger: 'axis', confine: true },
     xAxis: { type: 'category', data: data.map(c => formatDateTime(c[0], props.zone, { year: undefined })),
       axisLabel: { formatter: text => text.slice(-5), hideOverlap: true } },
@@ -35,7 +36,10 @@ function draw() {
             label: { position: ['insideStartTop', 'insideMiddleTop', 'insideEndTop'][i], color,
               backgroundColor: '#ffffffde', padding: 2 } })),
             ...(marker < 0 ? [] : [{ name: '形态', xAxis: marker, label: { position: 'insideEndBottom' }, lineStyle: { color: '#66768d' } }])] } },
-      { type: 'line', name: 'MA99', symbol: 'none', color: '#da8a10', data: data.map(c => Number(c[5].toPrecision(7))) }
+      ...[['MA99', '#da8a10'], ['MA20', '#3276cf'], ['MA60', '#9368bf']].map(([name, color], i) => ({
+        type: 'line', name, color, symbol: 'none', lineStyle: { width: 1.5 },
+        data: data.map(c => c[i + 5] == null ? null : Number(c[i + 5].toPrecision(7)))
+      }))
     ]
   }, true)
 }

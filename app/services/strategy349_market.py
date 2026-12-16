@@ -1,6 +1,7 @@
-"""349 监控和回测共用配置指定的公开永续行情，只接收连续、已收盘的 5 分钟线。"""
+"""349 监控和回测共用配置指定的公开永续行情，只接收连续、已收盘的 K 线。"""
 
 import asyncio
+import logging
 import math
 import os
 import time
@@ -8,9 +9,20 @@ from typing import List, NamedTuple
 
 import httpx
 
+logger = logging.getLogger(__name__)
+
 STEP = 300_000
 DAY = 288
 WARMUP = 600
+HOUR = 12 * STEP
+FOUR_HOURS = 4 * HOUR
+UTC_DAY = DAY * STEP
+INTERVALS = {
+    STEP: ("5m", "5m"),
+    HOUR: ("1h", "1H"),
+    FOUR_HOURS: ("4h", "4H"),
+    UTC_DAY: ("1d", "1Dutc"),
+}
 BASES = (
     "BTC",
     "ETH",
@@ -48,15 +60,15 @@ def closed_at() -> int:
     return int(time.time() * 1000) // STEP * STEP
 
 
-def parse_rows(rows: list, end: int, count: int, source: str = "okx") -> List[Candle]:
+def parse_rows(rows: list, end: int, count: int, source: str = "okx", step: int = STEP) -> List[Candle]:
     bars = {}
     for row in rows:
         at = int(row[0])
-        if not end - count * STEP <= at < end:
+        if not end - count * step <= at < end:
             continue
         # 两家均用基础币成交量。币安第 7 列是结束时间，OKX 第 7 列是基础币数量。
         if source == "binance":
-            if int(row[6]) != at + STEP - 1:
+            if int(row[6]) != at + step - 1:
                 raise ValueError("币安 K 线结束时间错误")
             volume = row[5]
         elif source == "okx":
@@ -75,7 +87,7 @@ def parse_rows(rows: list, end: int, count: int, source: str = "okx") -> List[Ca
         ):
             raise ValueError("K 线价格、成交量或重复数据异常")
         bars[at] = bar
-    if sorted(bars) != list(range(end - count * STEP, end, STEP)):
+    if sorted(bars) != list(range(end - count * step, end, step)):
         raise ValueError("收盘数据延迟或历史 K 线有缺口")
     return [bars[t] for t in sorted(bars)]
 
@@ -88,8 +100,9 @@ class CandleFeed:
         self._lock = asyncio.Lock()
         self._next_request = 0.0
         self._slots = asyncio.Semaphore(6)
+        self._frames = {}
 
-    async def _page(self, client, symbol, end, count):
+    async def _page(self, client, symbol, end, count, step=STEP):
         async with self._slots:
             for attempt in range(3):
                 async with self._lock:
@@ -101,16 +114,21 @@ class CandleFeed:
                             "https://fapi.binance.com/fapi/v1/klines",
                             params={
                                 "symbol": symbol,
-                                "interval": "5m",
+                                "interval": INTERVALS[step][0],
                                 "limit": count,
-                                "startTime": end - count * STEP,
+                                "startTime": end - count * step,
                                 "endTime": end - 1,
                             },
                         )
                     else:
                         response = await client.get(
                             "https://www.okx.com/api/v5/market/history-candles",
-                            params={"instId": symbol, "bar": "5m", "after": end, "limit": count},
+                            params={
+                                "instId": symbol,
+                                "bar": INTERVALS[step][1],
+                                "after": end,
+                                "limit": count,
+                            },
                         )
                     response.raise_for_status()
                     payload = response.json()
@@ -120,7 +138,7 @@ class CandleFeed:
                         payload = payload["data"]
                     if not isinstance(payload, list):
                         raise ValueError("行情数据格式错误")
-                    return parse_rows(payload, end, count, self.source)
+                    return parse_rows(payload, end, count, self.source, step)
                 except (httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
                     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
                         400,
@@ -134,10 +152,40 @@ class CandleFeed:
                     await asyncio.sleep(1 + attempt)
 
     async def load(self, client, symbol: str, end: int, days: int) -> List[Candle]:
-        count = WARMUP + days * DAY
+        return await self._series(client, symbol, end, WARMUP + days * DAY, STEP)
+
+    async def context(self, client, symbol, end, days):
+        # 仅监控需要日线和完整的多周期评分。回测只取同向判定所需的 MA20 和 3 根斜率预热。
+        async def frame(step):
+            cutoff = end // step * step
+            key = (symbol, step)
+            if days == 1 and key in self._frames:
+                cached = self._frames[key]
+                if cached[-1].time + step == cutoff:
+                    return cached
+            # 23 根计算均线与斜率，额外覆盖最多 36 根持仓、确认和突破回看。
+            count = 150 if days == 1 else 28 + days * UTC_DAY // step
+            bars = await self._series(client, symbol, cutoff, count, step)
+            if days == 1:
+                self._frames[key] = bars
+            return bars
+
+        steps = (HOUR, FOUR_HOURS, UTC_DAY) if days == 1 else (HOUR, FOUR_HOURS)
+        frames = await asyncio.gather(*(frame(step) for step in steps), return_exceptions=True)
+        result = {}
+        for step, data in zip(steps, frames):
+            if isinstance(data, Exception):
+                logger.warning("349 %s 缺少 %s 行情，%s", symbol, INTERVALS[step][0], data)
+            elif isinstance(data, BaseException):
+                raise data
+            else:
+                result[step] = data
+        return result
+
+    async def _series(self, client, symbol, end, count, step):
         pages = await asyncio.gather(
             *(
-                self._page(client, symbol, end - offset * STEP, min(self.page_size, count - offset))
+                self._page(client, symbol, end - offset * step, min(self.page_size, count - offset), step)
                 for offset in range(0, count, self.page_size)
             ),
             return_exceptions=True,
