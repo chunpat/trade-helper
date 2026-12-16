@@ -19,6 +19,10 @@
           <el-icon><TrendCharts /></el-icon>
           <span>市场洞察</span>
         </el-menu-item>
+        <el-menu-item index="/strategy-349">
+          <el-icon><Aim /></el-icon>
+          <span>349 战法监控</span>
+        </el-menu-item>
         <el-menu-item v-if="polymarketEnabled" index="/polymarket">
           <el-icon><Opportunity /></el-icon>
           <span>Polymarket</span>
@@ -83,7 +87,7 @@
 </template>
 
 <script>
-import { DataLine, Wallet, TrendCharts, Histogram, Document, Warning, Setting, CaretBottom, Opportunity } from '@element-plus/icons-vue'
+import { Aim, DataLine, Wallet, TrendCharts, Histogram, Document, Warning, Setting, CaretBottom, Opportunity } from '@element-plus/icons-vue'
 import { formatCurrentDateTime, getDisplayTimezoneLabel, getDisplayTimezoneOffsetLabel } from '@/utils/datetime'
 import { POLYMARKET_ENABLED } from './features'
 
@@ -132,6 +136,7 @@ export default {
     }
   },
   components: {
+    Aim,
     DataLine,
     Wallet,
     TrendCharts,

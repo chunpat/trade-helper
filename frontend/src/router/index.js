@@ -62,6 +62,12 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    path: '/strategy-349',
+    name: 'Strategy349',
+    component: () => import('../views/Strategy349.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
     path: '/market-insight',
     name: 'MarketInsight',
     component: () => import('../views/MarketInsight.vue'),
