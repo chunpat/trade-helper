@@ -13,6 +13,12 @@
         </el-radio-group>
       </div>
     </header>
+    <div class="actions">
+      <el-radio-group v-model="mode" size="small" aria-label="入场过滤">
+        <el-radio-button v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</el-radio-button>
+      </el-radio-group>
+      <p>{{ modeHints[mode] }}</p>
+    </div>
 
     <template v-if="tab === 'scan'">
       <div class="toolbar">
@@ -30,14 +36,19 @@
         <div><span>等待突破</span><b>{{ count('waiting') }}</b></div>
         <div><span>模拟跟踪中</span><b>{{ count('tracking') }}</b></div>
       </div>
-      <div v-if="current?.markets.length && !count('confirmed')" class="notice">
-        已扫描合约本次收盘没有新确认信号。待确认形态仍需收盘突破，跟踪中的模拟交易已过入场时点。
+      <div v-if="available && !count('confirmed')" class="notice">
+        {{ modes[mode] }} · 本次收盘没有新确认信号。待确认形态仍需收盘突破，跟踪中的模拟交易已过入场时点。
       </div>
       <article class="panel">
         <div class="toolbar">
-          <h2>形态列表 <small>{{ filtered.length }}</small></h2>
+          <div class="actions">
+            <h2>形态列表 <small>{{ filtered.length }}</small></h2>
+            <el-button v-if="mode !== 'base' && available" size="small" text type="primary"
+              @click="toggleFiltered">{{ scope === 'filtered' ? '返回当前观察' : '24h 已过滤 ' + count('filtered') + ' 个' }}</el-button>
+          </div>
           <div class="actions">
             <el-select v-model="scope" aria-label="信号状态" style="width: 148px">
+              <el-option v-if="mode !== 'base'" label="已过滤 · 24h" value="filtered" />
               <el-option label="当前观察" value="active" />
               <el-option label="新确认" value="confirmed" />
               <el-option label="待确认" value="waiting" />
@@ -68,10 +79,15 @@
           </el-table-column>
           <el-table-column label="战法" min-width="138"><template #default="{ row }">{{ row.kind }} · {{ kinds[row.kind] }}</template></el-table-column>
           <el-table-column label="形成时" width="90"><template #default="{ row }">{{ relation(row) }}</template></el-table-column>
-          <el-table-column label="状态" width="100"><template #default="{ row }"><el-tag :type="tag(row)">{{ status[row.status] }}</el-tag></template></el-table-column>
+          <el-table-column label="状态" min-width="116">
+            <template #default="{ row }"><el-tag :type="tag(row)">{{ outcome(row) }}</el-tag></template>
+          </el-table-column>
           <el-table-column label="形成时间" width="132"><template #default="{ row }">{{ shortTime(row.formed_at) }}</template></el-table-column>
           <el-table-column label="最新收盘" min-width="104"><template #default="{ row }">{{ price(row.close) }}</template></el-table-column>
           <el-table-column label="突破位" min-width="104"><template #default="{ row }">{{ price(row.trigger) }}</template></el-table-column>
+          <el-table-column label="目标净空间" width="108">
+            <template #default="{ row }"><span :class="tone(row.reward_pct)">{{ precise(row.reward_pct) }}</span></template>
+          </el-table-column>
           <el-table-column label="净盈亏比" width="96"><template #default="{ row }">{{ row.net_rr.toFixed(2) }}</template></el-table-column>
           <el-table-column width="85" fixed="right"><template #default="{ row }"><el-button link type="primary" :disabled="testing" @click.stop="openTest(row.symbol, row.kind)">回测</el-button></template></el-table-column>
         </el-table>
@@ -90,22 +106,26 @@
         <aside>
           <p v-if="market.trend">当前{{ market.trend.label }} · {{ market.trend.stage }} · 综合 {{ market.trend.score }} 分</p>
           <template v-if="selected">
-            <h2>{{ kinds[selected.kind] }} · {{ direction(selected) }} <small>{{ status[selected.status] }}</small></h2>
+            <h2>{{ kinds[selected.kind] }} · {{ direction(selected) }} <small>{{ outcome(selected) }}</small></h2>
             <p>形成时{{ relation(selected) }} · {{ selected.reason }}</p>
+            <p v-if="selected.blocked" class="negative">{{ stages[selected.checked_stage] }} {{ price(selected.checked_price) }} · {{ reasons[selected.blocked] }}，已跳过模拟入场。</p>
             <div class="levels">
               <div><span>结构止损</span><strong>{{ price(selected.stop) }}</strong></div>
               <div><span>参考目标</span><strong>{{ price(selected.target) }}</strong></div>
               <div><span>{{ selected.entry ? '模拟成交' : '测算参考' }}</span><strong>{{ price(selected.reference) }}</strong></div>
+              <div><span>目标净空间</span><strong :class="tone(selected.reward_pct)">{{ precise(selected.reward_pct) }}</strong></div>
+              <div><span>止损风险</span><strong>{{ precise(selected.risk_pct) }}</strong></div>
+              <div><span>保本退出价</span><strong>{{ price(selected.breakeven) }}</strong></div>
               <div><span>扣费后盈亏比</span><strong>{{ selected.net_rr.toFixed(2) }} : 1</strong></div>
             </div>
             <p v-if="selected.confirmed_at">确认于 {{ stamp(selected.confirmed_at) }}</p>
             <p v-if="selected.status === 'waiting'">等待 {{ shortTime(selected.formed_at + 900000) }} 前（含）收盘{{ selected.side === 'long' ? '高于' : '低于' }} {{ price(selected.trigger) }}。</p>
-            <p v-if="selected.net_pct != null">模拟净收益 {{ percent(selected.net_pct) }} · {{ shortTime(selected.exit_at) }} 结束</p>
-            <p v-else-if="selected.net_rr < 1" class="negative">目标净空间低于止损风险。</p>
+            <p v-if="selected.net_pct != null">模拟净收益 {{ precise(selected.net_pct) }} · {{ shortTime(selected.exit_at) }} 结束</p>
+            <p v-else-if="!selected.blocked && selected.net_rr < 1" class="negative">目标净空间低于止损风险。</p>
           </template>
           <template v-else>
             <h2>观察行情</h2>
-            <p>没有匹配的形态。可选择合约查看最近走势，或在“已结束”中复盘失效与止盈案例。</p>
+            <p>没有匹配的形态。可选择合约查看最近走势，或在“已结束”中复盘。</p>
           </template>
           <el-button plain type="primary" :disabled="testing" @click="openTest(market.symbol, selected?.kind)">回测 {{ base(market.symbol) }}</el-button>
         </aside>
@@ -132,17 +152,31 @@
       </article>
       <template v-if="result">
         <article class="panel">
-          <h2>独立回测对比</h2>
+          <h2>独立回测对比 <small>{{ modes[mode] }}</small></h2>
           <p>原版 A/B/C、实验 D、实验 E 分别模拟，可能同时持仓，收益不可直接相加。点击行查看对应明细。</p>
           <el-table :data="comparison" row-key="code" highlight-current-row :current-row-key="experiment" @row-click="row => experiment = row.code">
             <el-table-column prop="name" label="策略" min-width="155" />
             <el-table-column prop="count" label="笔数" width="80" />
             <el-table-column v-for="(name, key) in metrics" :key="key" :label="name" min-width="126">
-              <template #default="{ row }"><span :class="key === 'mean_pct' ? tone(row[key]) : ''">{{ percent(row[key]) }}</span></template>
+              <template #default="{ row }"><span :class="key === 'mean_pct' ? tone(row[key]) : ''">{{ key === 'mean_pct' ? precise(row[key]) : percent(row[key]) }}</span></template>
             </el-table-column>
           </el-table>
         </article>
-        <h2>{{ strategyNames[experiment] }} <small>回测详情</small></h2>
+        <article class="panel">
+          <h2>{{ strategyNames[experiment] }} <small>入场过滤对比 · 点击切换</small></h2>
+          <div class="modes">
+            <button v-for="item in modeComparison" :key="item.key" :aria-pressed="item.key === mode"
+              class="mode-card" @click="mode = item.key">
+              <span>{{ modes[item.key] }} · {{ item.total.count }} 笔</span>
+              <strong :class="tone(item.total.mean_pct)">{{ precise(item.total.mean_pct) }} <small>每笔净收益</small></strong>
+              <span>平均毛收益 {{ precise(item.total.gross_pct) }} · 成本 {{ precise(item.total.cost_pct) }}</span>
+              <span>触及目标 {{ item.total.target_count }} 笔，扣费后未盈利 {{ item.total.target_nonpositive }} 笔</span>
+            </button>
+          </div>
+          <p v-if="mode !== 'base'">{{ rejectionText }}。按候选首次未通过的原因计数，含尚未确认的形态。各档独立判断持仓冲突。</p>
+          <p v-if="report.total.count > 0 && report.total.count < 30">本档仅 {{ report.total.count }} 笔，少量交易就可能明显改变均值和胜率。</p>
+          <p v-if="report.total.mean_pct < 0" class="negative">本档平均净收益为负。降低交易频率可以减少成本，不能保证盈利。</p>
+        </article>
         <p>{{ sources[result.source] }} · {{ result.symbol }} · {{ stamp(result.start) }} 至 {{ stamp(result.end) }} · {{ report.pending }} 个待确认或未结束形态不计入收益</p>
         <div class="stats">
           <div><span>已结束交易</span><b>{{ report.total.count }}</b></div>
@@ -157,22 +191,22 @@
             <el-table-column prop="name" label="战法" min-width="146" />
             <el-table-column prop="count" label="笔数" width="80" />
             <el-table-column v-for="(name, key) in metrics" :key="key" :label="name" min-width="126">
-              <template #default="{ row }"><span :class="key === 'mean_pct' ? tone(row[key]) : ''">{{ percent(row[key]) }}</span></template>
+              <template #default="{ row }"><span :class="key === 'mean_pct' ? tone(row[key]) : ''">{{ key === 'mean_pct' ? precise(row[key]) : percent(row[key]) }}</span></template>
             </el-table-column>
           </el-table>
         </article>
         <article class="panel">
           <h2>交易明细</h2>
           <el-table :data="report.trades" max-height="420" empty-text="区间内无已结束交易">
-            <el-table-column type="expand"><template #default="{ row }"><p>{{ stamp(row.formed_at) }} · {{ row.reason }} · 止损 {{ price(row.stop) }} · 目标 {{ price(row.target) }}</p></template></el-table-column>
+            <el-table-column type="expand"><template #default="{ row }"><p>{{ stamp(row.formed_at) }} · {{ row.reason }} · 止损 {{ price(row.stop) }} · 目标 {{ price(row.target) }} · 毛收益 {{ precise(row.gross_pct) }} · 成本 {{ precise(row.cost_pct) }}</p></template></el-table-column>
             <el-table-column label="确认 / 入场" min-width="130"><template #default="{ row }">{{ shortTime(row.confirmed_at) }}</template></el-table-column>
             <el-table-column label="战法" min-width="130"><template #default="{ row }">{{ kinds[row.kind] }} · {{ direction(row) }}</template></el-table-column>
             <el-table-column label="形成时" min-width="88"><template #default="{ row }">{{ relation(row) }}</template></el-table-column>
             <el-table-column label="入场价"><template #default="{ row }">{{ price(row.entry) }}</template></el-table-column>
             <el-table-column label="结束时间" min-width="130"><template #default="{ row }">{{ shortTime(row.exit_at) }}</template></el-table-column>
             <el-table-column label="退出价"><template #default="{ row }">{{ price(row.exit_price) }}</template></el-table-column>
-            <el-table-column label="原因"><template #default="{ row }">{{ status[row.status] }}</template></el-table-column>
-            <el-table-column label="净收益" min-width="100"><template #default="{ row }"><span :class="tone(row.net_pct)">{{ percent(row.net_pct) }}</span></template></el-table-column>
+            <el-table-column label="原因" min-width="116"><template #default="{ row }">{{ outcome(row) }}</template></el-table-column>
+            <el-table-column label="净收益" min-width="100"><template #default="{ row }"><span :class="tone(row.net_pct)">{{ precise(row.net_pct) }}</span></template></el-table-column>
           </el-table>
         </article>
       </template>
@@ -194,6 +228,9 @@
         <p>D、E 仅在 1H、4H 同向时顺势观察。信号 K 线须顺势收阳或收阴，收盘位于顺势一端的 40% 内。D 要求此前三根净逆向移动，均量低于再前十二根。从趋势一侧回测同向倾斜的 5m MA20 或 MA60，极值距线不超过 0.5 ATR，收回趋势侧。目标取此前 24 根极值。</p>
         <h3>实验 E · 突破回测</h3>
         <p>前 12 根区间高度不超过 3.5 ATR，突破收盘越过边界且成交量达到区间均量 1.5 倍。随后六根内首次回测，极值距边界不超过突破时的 0.35 ATR，收盘守住突破侧。目标为边界顺势延伸一个区间高度。</p>
+        <h3>入场过滤</h3>
+        <p>原始对照保留旧版。默认“覆盖成本”要求目标收益扣除入场和退出两端的手续费、滑点后大于零。依次检查形态突破位、确认收盘价和模拟入场开盘价，任一不满足就跳过，已过滤形态可单独复盘。</p>
+        <p>“顺势 + 净盈亏比 ≥ 1”还要求形成时的 1H、4H 与形态方向一致，且目标净空间至少等于含成本的止损风险。各档独立模拟，过滤不占用持仓。触及目标按价格判断，胜负以扣费后收益判断。</p>
         <h3>确认与退出</h3><p>A、C 目标取此前 24 根最高或最低价。止损放在信号极值外 0.1 ATR。后续 3 根收盘突破信号高低点才确认，提前触及止损或目标就取消。下一根开盘越过止损或目标则跳过。持有最多 12 根，同币种按确认顺序保留首笔。</p>
         <p>净盈亏比按待确认突破价、新确认收盘价或模拟成交价计算，含双边手续费和滑点。页面不读取账户，不下单。</p>
       </div>
@@ -216,8 +253,23 @@ function relation(s) {
   if (!s.alignment) return '未同向'
   return (s.side === 'long' ? 1 : -1) === s.alignment ? '顺势' : '逆势'
 }
+const modes = { base: '原始对照', cost: '覆盖成本', strict: '顺势 + 净盈亏比 ≥ 1' }
+const modeHints = {
+  base: '保留全部原始形态，触及目标也可能净亏损。',
+  cost: '目标净收益须大于零，突破位、确认收盘与模拟开盘均检查。',
+  strict: '仅保留 1H、4H 同向且目标净空间不低于止损风险的形态。'
+}
+const reasons = { cost: '成本未覆盖', trend: '未顺势', ratio: '净盈亏比不足', missing: '趋势数据不足' }
+const stages = { trigger: '突破位', close: '确认收盘价', open: '模拟开盘价' }
+const mode = ref('cost')
 const status = { confirmed: '新确认', waiting: '待确认', tracking: '跟踪中', invalid: '已失效', missed: '提前达标',
-  expired: '已过期', gap: '跳空跳过', stop: '止损', target: '止盈', timeout: '到时退出' }
+  expired: '已过期', gap: '跳空跳过', stop: '止损', target: '触及目标', timeout: '到时退出' }
+const outcome = row => {
+  if (row.blocked) return reasons[row.blocked]
+  if (row.status === 'target' && row.net_pct <= 0) return '达标未盈利'
+  return status[row.status]
+}
+const precise = v => v == null ? '—' : v.toFixed(3) + '%'
 const metrics = { win_pct: '净胜率', mean_pct: '每笔平均净收益', return_pct: '组内复利收益', drawdown_pct: '组内最大回撤' }
 const active = ['confirmed', 'waiting', 'tracking']
 const store = useStore()
@@ -248,7 +300,7 @@ const stale = computed(() => scan.value && now.value >= scan.value.end + 300000)
 const current = computed(() => stale.value ? null : scan.value)
 const available = computed(() => Boolean(current.value?.markets.length))
 const symbols = ref([])
-const rows = computed(() => (current.value?.markets || []).flatMap(m => m.signals.map(s => ({
+const rows = computed(() => (current.value?.markets || []).flatMap(m => (mode.value === 'base' ? m.signals : m.profiles[mode.value]).map(s => ({
   ...s, close: m.close, key: [s.symbol, s.formed_at, s.side, s.kind].join('/')
 }))))
 const count = state => available.value ? rows.value.filter(s => s.status === state).length : '—'
@@ -256,7 +308,7 @@ const filtered = computed(() => rows.value.filter(s => {
   const filter = alignmentFilter.value
   if (filter === 'B' ? s.kind !== 'B' : filter !== 'all' && relation(s) !== filter) return false
   if ((kind.value !== 'all' && s.kind !== kind.value) || (symbol.value && s.symbol !== symbol.value)) return false
-  if (scope.value === 'ended') return !active.includes(s.status)
+  if (scope.value === 'ended') return !active.includes(s.status) && !s.blocked
   return scope.value === 'active' ? active.includes(s.status) : s.status === scope.value
 }).sort((a, b) => active.indexOf(a.status) - active.indexOf(b.status) || b.formed_at - a.formed_at))
 const selected = computed(() => filtered.value.find(r => r.key === selection.value) || filtered.value[0])
@@ -272,6 +324,19 @@ function focusMarket(s) {
 }
 watch(alignmentFilter, value => { if (value === 'B') kind.value = 'all' })
 watch(kind, value => { if (value !== 'all' && alignmentFilter.value === 'B') alignmentFilter.value = 'all' })
+watch(mode, value => {
+  if (value === 'base' && scope.value === 'filtered') scope.value = 'active'
+})
+function toggleFiltered() {
+  if (scope.value === 'filtered') {
+    scope.value = 'active'
+    return
+  }
+  alignmentFilter.value = 'all'
+  kind.value = 'all'
+  symbol.value = ''
+  scope.value = 'filtered'
+}
 function select(row) { selection.value = row.key }
 
 const testing = ref(false)
@@ -280,12 +345,19 @@ const days = ref(7)
 const result = shallowRef(null)
 const sourceLabel = computed(() => sources[scan.value?.source] || (loading.value ? '正在获取行情源' : '行情源不可用'))
 const testError = ref('')
-const groups = computed(() => Object.entries(result.value.groups).map(([code, data]) => ({ ...data, name: code + ' · ' + kinds[code] })))
+const profile = key => key === 'base' ? result.value : result.value.profiles[key]
+const groups = computed(() => Object.entries(profile(mode.value).groups).map(([code, data]) => ({ ...data, name: code + ' · ' + kinds[code] })))
 watch([days, testSymbol], () => { result.value = null; testError.value = '' }, { flush: 'sync' })
 const experiment = ref('ABC')
-const report = computed(() => experiment.value === 'ABC' ? result.value : result.value.experiments[experiment.value])
+const groupReport = (key, code) => code === 'ABC' ? profile(key) : profile(key).experiments[code]
+const report = computed(() => groupReport(mode.value, experiment.value))
+const modeComparison = computed(() => Object.keys(modes).map(key => ({ key, total: groupReport(key, experiment.value).total })))
+const rejectionText = computed(() => {
+  const entries = Object.entries(report.value.rejected)
+  return entries.length ? '过滤原因 · ' + entries.map(([key, n]) => reasons[key] + ' ' + n + ' 个').join('、') : '本档无过滤记录'
+})
 const comparison = computed(() => Object.entries(strategyNames).map(([code, name]) => ({
-  name, code, ...(code === 'ABC' ? result.value : result.value.experiments[code]).total
+  name, code, ...groupReport(mode.value, code).total
 })))
 function openTest(s, code) {
   experiment.value = ['D', 'E'].includes(code) ? code : 'ABC'
@@ -300,8 +372,8 @@ async function runTest() {
   testError.value = ''
   try {
     const data = await strategy349.backtest(testSymbol.value, days.value)
-    if (!data.experiments?.D || !data.experiments?.E) {
-      testError.value = '当前接口尚未提供 D、E 回测，请确认后端版本'
+    if (!data.profiles?.cost?.experiments?.D || !data.profiles?.strict?.experiments?.E) {
+      testError.value = '当前接口尚未提供入场过滤对比，请确认后端版本'
       return
     }
     result.value = data
@@ -321,6 +393,11 @@ async function refresh() {
   scanError.value = ''
   try {
     const data = await strategy349.scan()
+    if (data.markets.some(m => !m.profiles?.cost || !m.profiles?.strict)) {
+      scan.value = null
+      scanError.value = '当前接口尚未提供入场过滤，请确认后端版本'
+      return
+    }
     symbols.value = data.symbols
     if (!data.symbols.includes(testSymbol.value)) testSymbol.value = data.symbols[0]
     if (!data.symbols.includes(symbol.value)) symbol.value = ''
@@ -359,6 +436,10 @@ h1 { font-size: 24px; }
 h2 { font-size: 16px; }
 small,p,.stats span,.levels span { color: #617389; font-size: 13px; line-height: 1.75; font-weight: normal; }
 small { margin-left: 8px; }
+.modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(255px,100%),1fr)); gap: 10px; }
+.mode-card { cursor: pointer; display: grid; gap: 8px; text-align: left; background: white; padding: 14px; border: 1px solid #dae3ed; border-radius: 10px; color: #425871; font-size: 13px; }
+.mode-card:hover,.mode-card[aria-pressed="true"] { background: #f2f8ff; border-color: #4593e8; }
+.mode-card strong { font-size: 21px; }
 .stats,.levels { display: grid; gap: 12px; grid-template-columns: repeat(4,minmax(0,1fr)); }
 .panel,.stats > div { background: white; border: 1px solid #e0e6ed; border-radius: 12px; padding: 18px; min-width: 0; }
 .panel > :not(:first-child) { margin-top: 12px; }

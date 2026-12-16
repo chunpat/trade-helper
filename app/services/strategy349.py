@@ -1,6 +1,7 @@
 """349 课件的可复算版本。每个形态的价位只取形成当时已收盘的数据。"""
 
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
 from math import fsum
 from typing import List, Optional
 
@@ -12,6 +13,7 @@ WAIT = 3
 HOLD = 12
 FEE = 0.0005
 SLIPPAGE = 0.0002
+MODES = ("base", "cost", "strict")
 
 
 @dataclass
@@ -31,6 +33,10 @@ class Signal:
     exit_price: Optional[float] = None
     net_pct: Optional[float] = None
     alignment: Optional[int] = None
+    confirmation_price: Optional[float] = None
+    blocked: Optional[str] = None
+    checked_price: Optional[float] = None
+    checked_stage: Optional[str] = None
 
 
 def closed_index(bars, i, periods):
@@ -192,10 +198,45 @@ def continuation_setups(symbol, bars, trend):
                 break
 
 
-def follow(signal: Signal, future: List[Candle]) -> Signal:
+def entry_metrics(s: Signal, price: float):
+    """按同一套双边成本计算目标净空间、止损风险和保本退出价。"""
+    d = 1 if s.side == "long" else -1
+    cost = FEE + SLIPPAGE
+    reward = d * (s.target - price) - cost * (price + s.target)
+    risk = d * (price - s.stop) + cost * (price + s.stop)
+    return dict(
+        reference=price,
+        net_rr=reward / risk,
+        reward_pct=100 * reward / price,
+        risk_pct=100 * risk / price,
+        breakeven=price * (d + cost) / (d - cost),
+    )
+
+
+def blocked(s, mode, price, stage):
+    # 突破确认只能让入场价更差。若突破位已不合格，形成时就可以排除。
+    if mode == "base":
+        return False
+    levels = entry_metrics(s, price)
+    if levels["reward_pct"] <= 1e-12:
+        reason = "cost"
+    elif mode == "strict" and s.alignment != (1 if s.side == "long" else -1):
+        reason = "missing" if s.alignment is None else "trend"
+    elif mode == "strict" and levels["net_rr"] < 1:
+        reason = "ratio"
+    else:
+        return False
+    s.status, s.blocked = "filtered", reason
+    s.checked_price, s.checked_stage = price, stage
+    return True
+
+
+def follow(signal: Signal, future: List[Candle], mode="base") -> Signal:
     """先确认再在下一根开盘模拟成交。单根同时触及止盈止损时，按止损计算。"""
     s = signal
     d = 1 if s.side == "long" else -1
+    if blocked(s, mode, s.trigger, "trigger"):
+        return s
     held = 0
     for n, bar in enumerate(future, 1):
         adverse, favorable = (bar.low, bar.high) if d == 1 else (bar.high, bar.low)
@@ -206,6 +247,9 @@ def follow(signal: Signal, future: List[Candle]) -> Signal:
                 s.status = "invalid" if stop_hit else "missed"
                 break
             if d * (bar.close - s.trigger) > 0:
+                if blocked(s, mode, bar.close, "close"):
+                    return s
+                s.confirmation_price = bar.close
                 s.confirmed_at = bar.time + STEP
                 s.status = "confirmed"
             elif n == WAIT:
@@ -216,6 +260,8 @@ def follow(signal: Signal, future: List[Candle]) -> Signal:
             if d * (bar.open - s.stop) <= 0 or d * (s.target - bar.open) <= 0:
                 s.status = "gap"
                 break
+            if blocked(s, mode, bar.open, "open"):
+                return s
             s.entry = bar.open
             s.status = "tracking"
         held += 1
@@ -236,16 +282,16 @@ def follow(signal: Signal, future: List[Candle]) -> Signal:
     return s
 
 
-def simulate(bars, candidates, trend):
+def simulate(bars, candidates, trend, mode="base"):
     signals = []
     for i, s in candidates:
-        s.alignment = trend.at(s.formed_at)
-        signals.append(follow(s, bars[i + 1 : i + 1 + WAIT + HOLD]))
+        sample = replace(s, alignment=trend.at(s.formed_at))
+        signals.append(follow(sample, bars[i + 1 : i + 1 + WAIT + HOLD], mode))
     # 同币种先确认者优先，持有期内不叠加。排序只依赖确认时刻，不依赖未来收益。
     free_at = 0
     result = []
     for s in sorted(signals, key=lambda x: x.confirmed_at or x.formed_at):
-        if s.confirmed_at and s.status != "gap":
+        if s.confirmed_at and s.status not in ("gap", "filtered"):
             if s.confirmed_at < free_at:
                 continue
             free_at = s.exit_at or bars[-1].time + STEP + 1
@@ -259,16 +305,21 @@ def analyze(symbol: str, bars: List[Candle], frames=None) -> List[Signal]:
     return simulate(bars, setups(symbol, bars), trend)
 
 
-def compare_strategies(symbol, bars, trend):
-    # 原版和两个扩展各自去重，避免新形态改变 A/B/C 历史结果。
-    result = {"ABC": simulate(bars, setups(symbol, bars), trend)}
+def run_profiles(symbol, bars, trend):
+    # 只识别一次形态，各模式从未成交的候选独立回放，过滤后再判断持仓冲突。
+    candidates = {"ABC": list(setups(symbol, bars))}
     if trend.at(bars[-1].time + STEP) is not None:
-        candidates = {"D": [], "E": []}
+        candidates.update(D=[], E=[])
         for i, signal in continuation_setups(symbol, bars, trend):
             candidates[signal.kind].append((i, signal))
-        for kind, entries in candidates.items():
-            result[kind] = simulate(bars, entries, trend)
-    return result
+    return {
+        mode: {k: simulate(bars, entries, trend, mode) for k, entries in candidates.items()} for mode in MODES
+    }
+
+
+def trade_details(s):
+    gross = 100 * (1 if s.side == "long" else -1) * (s.exit_price - s.entry) / s.entry
+    return dict(asdict(s), gross_pct=gross, cost_pct=gross - s.net_pct)
 
 
 def metrics(trades):
@@ -280,8 +331,13 @@ def metrics(trades):
         peak = max(peak, equity)
         drawdown = max(drawdown, 1 - equity / peak)
     n = len(values)
+    costs = [100 * (FEE + SLIPPAGE) * (s.entry + s.exit_price) / s.entry for s in trades]
     return dict(
         count=n,
+        gross_pct=(fsum(values) + fsum(costs)) / n if n else None,
+        cost_pct=fsum(costs) / n if n else None,
+        target_count=sum(s.status == "target" for s in trades),
+        target_nonpositive=sum(s.status == "target" and s.net_pct <= 0 for s in trades),
         win_pct=100 * sum(v > 0 for v in values) / n if n else None,
         mean_pct=fsum(values) / n if n else None,
         return_pct=100 * (equity - 1) if n else None,
@@ -294,20 +350,28 @@ def summarize(signals):
     return dict(
         total=metrics(trades),
         pending=sum(s.status in ("confirmed", "tracking", "waiting") for s in signals),
-        trades=[asdict(s) for s in reversed(trades)],
+        rejected=dict(Counter(s.blocked for s in signals if s.blocked)),
+        trades=[trade_details(s) for s in reversed(trades)],
+    )
+
+
+def summarize_profile(strategies):
+    signals = strategies["ABC"]
+    return dict(
+        **summarize(signals),
+        groups={k: metrics([s for s in signals if s.kind == k and s.net_pct is not None]) for k in LABELS},
+        experiments={k: summarize(v) for k, v in strategies.items() if k != "ABC"},
     )
 
 
 def backtest(symbol, bars, frames=None):
-    strategies = compare_strategies(symbol, bars, Alignment(frames or {}))
-    signals = strategies.pop("ABC")
+    profiles = run_profiles(symbol, bars, Alignment(frames or {}))
     return dict(
         symbol=symbol,
         start=bars[WARMUP].time,
         end=bars[-1].time + STEP,
         fee_pct=100 * FEE,
         slippage_pct=100 * SLIPPAGE,
-        **summarize(signals),
-        groups={k: metrics([s for s in signals if s.kind == k and s.net_pct is not None]) for k in LABELS},
-        experiments={k: summarize(v) for k, v in strategies.items()},
+        **summarize_profile(profiles.pop("base")),
+        profiles={mode: summarize_profile(groups) for mode, groups in profiles.items()},
     )

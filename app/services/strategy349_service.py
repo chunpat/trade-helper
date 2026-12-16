@@ -8,23 +8,25 @@ from math import fsum
 
 import httpx
 
-from app.services.strategy349 import FEE, SLIPPAGE, backtest, compare_strategies
+from app.services.strategy349 import backtest, entry_metrics, run_profiles
 from app.services.strategy349_market import STEP, closed_at, configured_feed
 from app.services.strategy349_trend import Alignment, overview
 
 logger = logging.getLogger(__name__)
 
 
+def signal_rows(strategies):
+    rows = []
+    for group in strategies.values():
+        for signal in group:
+            price = signal.checked_price or signal.entry or signal.confirmation_price or signal.trigger
+            rows.append(dict(asdict(signal), **entry_metrics(signal, price)))
+    return rows
+
+
 def snapshot(symbol, bars, frames):
     trend = Alignment(frames)
-    strategies = compare_strategies(symbol, bars, trend)
-    signals = []
-    for signal in (s for group in strategies.values() for s in group):
-        row = asdict(signal)
-        price = signal.entry or (bars[-1].close if signal.status == "confirmed" else signal.trigger)
-        reward = abs(signal.target - price) - (FEE + SLIPPAGE) * (price + signal.target)
-        risk = abs(signal.stop - price) + (FEE + SLIPPAGE) * (price + signal.stop)
-        signals.append(dict(row, reference=price, net_rr=reward / risk))
+    profiles = run_profiles(symbol, bars, trend)
     # 图表只需最近一天；均线用完整预热数据计算。
     closes = [b.close for b in bars]
     chart = [
@@ -35,7 +37,8 @@ def snapshot(symbol, bars, frames):
         symbol=symbol,
         close=bars[-1].close,
         chart=chart,
-        signals=signals,
+        signals=signal_rows(profiles.pop("base")),
+        profiles={mode: signal_rows(groups) for mode, groups in profiles.items()},
         trend=overview(bars, frames),
         alignment=trend.at(bars[-1].time + STEP),
     )

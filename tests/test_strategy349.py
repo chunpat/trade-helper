@@ -381,3 +381,66 @@ async def test_high_timeframes_align_and_cache(source):
         assert len(frames) == 3
         assert await feed.context(client, "BTC", end + STEP, 1) == frames
         assert sorted(calls) == sorted(["1H", "4H", "1Dutc"] if source == "okx" else ["1h", "4h", "1d"])
+
+
+@pytest.mark.parametrize("side,d", [("long", 1), ("short", -1)])
+def test_cost_gate_at_trigger_confirmation_and_open(side, d):
+    s = signal(side)
+    exact = engine.entry_metrics(s, s.trigger)["breakeven"]
+    s.target = exact
+    assert engine.entry_metrics(s, s.trigger)["reward_pct"] == pytest.approx(0, abs=1e-12)
+    assert follow(s, [], "cost").checked_stage == "trigger"
+
+    def point(i, px):
+        return bar(i, px, px, px, px)
+
+    near = signal(side).target - 0.05 * d
+    failed = follow(signal(side), [point(1, near)], "cost")
+    assert failed.status == "filtered" and failed.blocked == "cost" and failed.checked_stage == "close"
+    assert failed.confirmed_at is None and failed.checked_price == near
+    first = point(1, 100 + 2 * d)
+    assert follow(signal(side), [first], "cost").status == "confirmed"
+    future = [first, point(2, near), point(3, signal(side).target)]
+    skipped = follow(signal(side), future, "cost")
+    assert skipped.checked_stage == "open" and skipped.entry is None and skipped.net_pct is None
+    base = follow(signal(side), future)
+    summary = engine.summarize([base])
+    assert base.status == "target" and base.net_pct < 0
+    assert summary["total"]["target_nonpositive"] == summary["total"]["target_count"] == 1
+    row = summary["trades"][0]
+    assert row["gross_pct"] - row["cost_pct"] == pytest.approx(row["net_pct"])
+
+
+@pytest.mark.parametrize("alignment,reason", [(None, "missing"), (-1, "trend"), (0, "trend"), (1, "ratio")])
+def test_strict_gate_uses_only_known_direction_and_prices(alignment, reason):
+    s = signal()
+    s.alignment = alignment
+    assert follow(s, [bar(1, 101, 104, 100, 103)], "strict").blocked == reason
+    assert s.checked_stage == ("close" if alignment == 1 else "trigger")
+    s = signal()
+    s.alignment = 1
+    assert follow(s, [bar(1, 101, 102, 100, 101.5)], "strict").status == "confirmed"
+
+
+def test_filtered_candidate_frees_slot_without_mutating_original(monkeypatch):
+    bars = [bar(i) for i in range(WARMUP + 5)]
+    bars[WARMUP + 1] = bar(WARMUP + 1, 100, 102, 100, 101.9)
+    bars[WARMUP + 2] = bar(WARMUP + 2, 101.9, 101.99, 100, 101.95)
+    bars[WARMUP + 3] = bar(WARMUP + 3, 101.95, 109, 100, 108)
+    first, second = signal(), signal()
+    first.target = 102.01
+    first.formed_at = (WARMUP + 1) * STEP
+    second.formed_at = (WARMUP + 2) * STEP
+    monkeypatch.setattr(engine, "setups", lambda *args: [(WARMUP, first), (WARMUP + 1, second)])
+    out = backtest("BTC", bars)
+    guarded = out["profiles"]["cost"]
+    assert guarded["rejected"] == {"cost": 1}
+    assert out["trades"][0]["formed_at"] == first.formed_at
+    assert guarded["trades"][0]["formed_at"] == second.formed_at
+    assert guarded["trades"][0]["net_pct"] > 0
+    assert first.status == second.status == "waiting"
+    snap = service.snapshot("BTC", bars, {})
+    rows = snap["profiles"]["cost"]
+    assert [x["status"] for x in rows] == ["filtered", "target"]
+    assert rows[0]["reference"] == 101.9 and rows[0]["reward_pct"] < 0
+    assert rows[1]["entry"] == guarded["trades"][0]["entry"]
