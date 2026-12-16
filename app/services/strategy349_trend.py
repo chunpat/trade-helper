@@ -4,6 +4,7 @@ from math import fsum
 
 from app.services.strategy349_market import Candle, FOUR_HOURS, HOUR, STEP, UTC_DAY
 
+TREND_WINDOW = 150
 WEIGHTS = {UTC_DAY: 15, FOUR_HOURS: 30, HOUR: 30, 3 * STEP: 15, STEP: 10}
 NAMES = {UTC_DAY: "1D", FOUR_HOURS: "4H", HOUR: "1H", 3 * STEP: "15m", STEP: "5m"}
 
@@ -84,7 +85,7 @@ def adx14(bars):
 
 
 def evaluate(bars):
-    bars = bars[-150:]
+    bars = bars[-TREND_WINDOW:]
     closes = [b.close for b in bars]
     price = closes[-1]
     ma20, ma60, ma99 = (fsum(closes[-n:]) / n for n in (20, 60, 99))
@@ -128,7 +129,7 @@ def overview(bars, frames):
     detail = {}
     for step in WEIGHTS:
         data = series.get(step, [])
-        if len(data) < 150 or data[-1].time + step != end // step * step:
+        if len(data) < TREND_WINDOW or data[-1].time + step != end // step * step:
             return None
         detail[NAMES[step]] = dict(evaluate(data), end=data[-1].time + step)
     score = round(sum(weight * detail[NAMES[k]]["score"] for k, weight in WEIGHTS.items()) / 100, 2)

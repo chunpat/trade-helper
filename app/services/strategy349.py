@@ -45,9 +45,9 @@ class Signal:
     best_close_pct: Optional[float] = None
 
 
-def closed_index(bars, i, periods):
+def closed_index(bars, i, periods, step=STEP):
     # UTC 整点对齐，忽略尚未走完的高周期。
-    return i - (bars[i].time // STEP + 1) % periods
+    return i - (bars[i].time // step + 1) % periods
 
 
 def choppy(closes, i):
@@ -56,11 +56,14 @@ def choppy(closes, i):
     return sum(a != b for a, b in zip(sides, sides[1:])) >= 3
 
 
-def setups(symbol: str, bars: List[Candle], window=HOLD):
+def setups(symbol: str, bars: List[Candle], window=HOLD, *, step=STEP, start=None):
     closes = [b.close for b in bars]
     momentum = macd(bars)
     # 额外回看窗口使跨日未结束的形态也能参与去重。
-    for i in range(WARMUP - WAIT - window - 1, len(bars)):
+    first = WARMUP - WAIT - window - 1 if start is None else start
+    m15_periods = 3 * STEP // step
+    hour_size = 12 * STEP // step
+    for i in range(first, len(bars)):
         b = bars[i]
         span = b.high - b.low
         if span <= 0 or b.volume <= 0:
@@ -77,9 +80,9 @@ def setups(symbol: str, bars: List[Candle], window=HOLD):
             continue
         ma = fsum(closes[i - 98 : i + 1]) / 99
         old_ma = fsum(closes[i - 104 : i - 5]) / 99
-        m15 = closed_index(bars, i, 3)
-        ma15 = fsum(closes[m15 - 294 : m15 + 1 : 3]) / 99
-        hour, four = (closed_index(bars, i, k) for k in (12, 48))
+        m15 = closed_index(bars, i, m15_periods, step)
+        ma15 = fsum(closes[m15 - 98 * m15_periods : m15 + 1 : m15_periods]) / 99
+        hour, four = (closed_index(bars, i, k, step) for k in (hour_size, 4 * hour_size))
         high, low = max(p.high for p in prior), min(p.low for p in prior)
         for d in (1, -1):
             wick = lower if d == 1 else upper
@@ -90,7 +93,8 @@ def setups(symbol: str, bars: List[Candle], window=HOLD):
             stop = extreme - d * 0.1 * atr
             # 多空镜像。A 优先，B 与 C 分别要求刷新和守住前极值。
             aligned = d * (closes[m15] - ma15) > 0 and (
-                d * (closes[hour] - closes[hour - 12]) > 0 or d * (closes[four] - closes[four - 48]) > 0
+                d * (closes[hour] - closes[hour - hour_size]) > 0
+                or d * (closes[four] - closes[four - 4 * hour_size]) > 0
             )
             if (
                 aligned
@@ -129,17 +133,18 @@ def setups(symbol: str, bars: List[Candle], window=HOLD):
                     continue
             if min(stop, goal) > 0 and d * (goal - trigger) > 0:
                 yield i, Signal(
-                    symbol, kind, "long" if d == 1 else "short", b.time + STEP, trigger, stop, goal, reason
+                    symbol, kind, "long" if d == 1 else "short", b.time + step, trigger, stop, goal, reason
                 )
 
 
-def continuation_setups(symbol, bars, trend, window=HOLD):
+def continuation_setups(symbol, bars, trend, window=HOLD, *, step=STEP, start=None):
     """D、E 是独立研究形态，多空镜像。记录突破，最多等六根，只检查首次回测边界。"""
     closes = [b.close for b in bars]
     breakout = None
-    for i in range(WARMUP - WAIT - window - 7, len(bars)):
+    first = WARMUP - WAIT - window - 1 if start is None else start
+    for i in range(first - 6, len(bars)):
         b = bars[i]
-        end = b.time + STEP
+        end = b.time + step
         d = trend.at(end)
         if not d or b.volume <= 0:
             breakout = None
@@ -329,12 +334,12 @@ def analyze(symbol: str, bars: List[Candle], frames=None) -> List[Signal]:
     return simulate(bars, setups(symbol, bars), trend)
 
 
-def setup_groups(symbol, bars, trend, window):
+def setup_groups(symbol, bars, trend, window, **timeframe):
     # 只识别一次形态，各模式从未成交的候选独立回放，过滤后再判断持仓冲突。
-    candidates = {"ABC": list(setups(symbol, bars, window))}
-    if trend.at(bars[-1].time + STEP) is not None:
+    candidates = {"ABC": list(setups(symbol, bars, window, **timeframe))}
+    if trend.at(bars[-1].time + timeframe.get("step", STEP)) is not None:
         candidates.update(D=[], E=[])
-        for i, signal in continuation_setups(symbol, bars, trend, window):
+        for i, signal in continuation_setups(symbol, bars, trend, window, **timeframe):
             candidates[signal.kind].append((i, signal))
     return candidates
 

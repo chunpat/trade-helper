@@ -10,10 +10,11 @@
         <el-radio-group v-model="tab">
           <el-radio-button value="scan">机会监控</el-radio-button>
           <el-radio-button value="test">历史回测</el-radio-button>
+          <el-radio-button value="study">入场研究</el-radio-button>
         </el-radio-group>
       </div>
     </header>
-    <div class="actions">
+    <div v-if="tab !== 'study'" class="actions">
       <el-radio-group v-model="mode" size="small" aria-label="入场过滤">
         <el-radio-button v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</el-radio-button>
       </el-radio-group>
@@ -126,6 +127,13 @@
               <el-progress :percentage="Math.round(selected.held * 100 / 12)" :show-text="false" :stroke-width="5" />
               <p>若未触及止损或目标，{{ shortTime(selected.confirmed_at + 3600000) }} 到时退出。</p>
             </div>
+            <div v-if="selected.evidence" class="holding evidence">
+              <strong>形态形成时 · 仅供复核</strong>
+              <p>15m ADX14 {{ selected.evidence.adx?.toFixed(2) ?? '—' }} · {{ regime }}</p>
+              <p v-if="base(selected.symbol) !== 'BTC'">BTC 1H / 4H · {{ btcEvidence }}</p>
+              <p>前 4 小时{{ selected.side === 'long' ? '低点' : '高点' }} {{ price(selected.evidence.level) }} · 距离 {{ selected.evidence.distance?.toFixed(2) ?? '—' }} ATR</p>
+              <p>相对前 20 根均量 {{ selected.evidence.volume_ratio?.toFixed(2) ?? '—' }} 倍 · {{ selected.evidence.level_match ? '符合缩量测试' : '未满足缩量测试' }}</p>
+            </div>
             <p v-if="selected.confirmed_at">确认于 {{ stamp(selected.confirmed_at) }}</p>
             <p v-if="selected.status === 'waiting'">等待 {{ shortTime(selected.formed_at + 900000) }} 前（含）收盘{{ selected.side === 'long' ? '高于' : '低于' }} {{ price(selected.trigger) }}。</p>
             <p v-if="selected.net_pct != null">模拟净收益 {{ precise(selected.net_pct) }} · {{ shortTime(selected.exit_at) }} 结束</p>
@@ -143,7 +151,7 @@
     <template v-else>
       <article class="panel">
         <div class="toolbar">
-          <h2>单合约回测</h2>
+          <h2>{{ tab === 'study' ? '单合约入场研究' : '单合约回测' }}</h2>
           <div class="actions">
             <el-select v-model="testSymbol" filterable :disabled="testing" aria-label="回测合约" style="width: 150px">
               <el-option v-for="s in symbols" :key="s" :label="base(s) + ' / USDT'" :value="s" />
@@ -154,11 +162,17 @@
             <el-button type="primary" :disabled="!testSymbol" :loading="testing" @click="runTest">{{ testing ? '校验历史行情中' : '开始回测' }}</el-button>
           </div>
         </div>
+        <p v-if="tab === 'study'">各实验固定使用“覆盖成本”和原版 60 分钟退出。研究结果不改变监控条件。</p>
         <p>按 1 倍名义敞口复利模拟，各组内同币种不叠仓。单边手续费 0.05% + 滑点 0.02%，未计资金费。仅统计已结束交易。</p>
         <p>形态形成后 3 根内收盘突破，下一根开盘模拟成交。同根双触按止损。退出实验仅用于回测，监控沿用原版 60 分钟。</p>
         <el-alert v-if="testError" :title="testError" type="error" :closable="false" />
       </article>
-      <template v-if="result">
+      <template v-if="tab === 'study'">
+        <strategy349-entry-study v-if="result?.entry_study" :result="result" :zone="zone" />
+        <el-alert v-else-if="result" type="warning" title="当前接口尚未提供入场研究，请确认后端版本" :closable="false" />
+        <p v-else-if="!testing && !testError" class="notice">选择合约和区间，点击“开始回测”比较趋势强弱、关键价位、BTC 同向和 15 分钟主形态。</p>
+      </template>
+      <template v-else-if="result">
         <article class="panel">
           <h2>独立回测对比 <small>{{ modes[mode] }} · {{ exitNames[exitRule] }}</small></h2>
           <p>原版 A/B/C、实验 D、实验 E 分别模拟，可能同时持仓，收益不可直接相加。点击行查看对应明细。</p>
@@ -270,6 +284,9 @@
         <p>D、E 仅在 1H、4H 同向时顺势观察。信号 K 线须顺势收阳或收阴，收盘位于顺势一端的 40% 内。D 要求此前三根净逆向移动，均量低于再前十二根。从趋势一侧回测同向倾斜的 5m MA20 或 MA60，极值距线不超过 0.5 ATR，收回趋势侧。目标取此前 24 根极值。</p>
         <h3>实验 E · 突破回测</h3>
         <p>前 12 根区间高度不超过 3.5 ATR，突破收盘越过边界且成交量达到区间均量 1.5 倍。随后六根内首次回测，极值距边界不超过突破时的 0.35 ATR，收盘守住突破侧。目标为边界顺势延伸一个区间高度。</p>
+        <h3>入场研究</h3>
+        <p>仅用于比较。取形态形成时最近 150 根已收盘 15 分钟线计算 ADX14。强趋势顺势要求 ADX 至少为 25 且本币 1H、4H 同向，弱趋势要求 ADX 低于 20。BTC 联动仅用于其他合约，以同源 BTC 的 1H、4H 同向为准。</p>
+        <p>缩量测试比较前 48 根 5 分钟线极值，距离不超过 0.5 ATR。做多收回前低之上，做空收回前高之下，成交量低于此前 20 根均量。15 分钟主形态只在完整 15 分钟线收盘后启动 5 分钟确认。</p>
         <h3>入场过滤</h3>
         <p>原始对照保留旧版。默认“覆盖成本”要求目标收益扣除入场和退出两端的手续费、滑点后大于零。依次检查形态突破位、确认收盘价和模拟入场开盘价，任一不满足就跳过，已过滤形态可单独复盘。</p>
         <p>“顺势 + 净盈亏比 ≥ 1”还要求形成时的 1H、4H 与形态方向一致，且目标净空间至少等于含成本的止损风险。各档独立模拟，过滤不占用持仓。触及目标按价格判断，胜负以扣费后收益判断。</p>
@@ -289,6 +306,7 @@ import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useStore } from 'vuex'
 import { strategy349 } from '@/api'
 import { formatDateTime } from '@/utils/datetime'
+import Strategy349EntryStudy from '@/components/Strategy349EntryStudy.vue'
 import Strategy349Trend from '@/components/Strategy349Trend.vue'
 import Strategy349Chart from '@/components/Strategy349Chart.vue'
 
@@ -367,6 +385,20 @@ const filtered = computed(() => rows.value.filter(s => {
   return scope.value === 'active' ? active.includes(s.status) : s.status === scope.value
 }).sort((a, b) => active.indexOf(a.status) - active.indexOf(b.status) || b.formed_at - a.formed_at))
 const selected = computed(() => filtered.value.find(r => r.key === selection.value) || filtered.value[0])
+const regime = computed(() => {
+  const adx = selected.value?.evidence?.adx
+  if (adx == null) return '数据不足'
+  return adx >= 25 ? '强趋势' : adx < 20 ? '弱趋势' : '过渡区间'
+})
+const btcEvidence = computed(() => {
+  const history = current.value?.markets.find(m => base(m.symbol) === 'BTC')?.hourly_alignment
+  const hour = Math.floor(selected.value.formed_at / 3600000) * 3600000
+  const d = history?.[hour]
+  if (d == null) return '数据不足'
+  if (!d) return '未同向'
+  const aligned = d === (selected.value.side === 'long' ? 1 : -1)
+  return (d > 0 ? '同涨' : '同跌') + (aligned ? '，与形态同向' : '，与形态反向')
+})
 const market = computed(() => {
   const list = current.value?.markets || []
   return list.find(m => m.symbol === (selected.value?.symbol || chartSymbol.value)) || list[0]

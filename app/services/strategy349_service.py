@@ -8,40 +8,51 @@ from math import fsum
 
 import httpx
 
-from app.services.strategy349 import backtest, entry_metrics, run_profiles
-from app.services.strategy349_market import STEP, closed_at, configured_feed
+from app.services.strategy349 import entry_metrics, run_profiles
+from app.services.strategy349_entry import EntryContext, history_with_study
+from app.services.strategy349_market import HOUR, STEP, closed_at, configured_feed
 from app.services.strategy349_trend import Alignment, overview
 
 logger = logging.getLogger(__name__)
 
 
-def signal_rows(strategies):
+def signal_rows(strategies, context):
     rows = []
     for group in strategies.values():
         for signal in group:
             price = signal.checked_price or signal.entry or signal.confirmation_price or signal.trigger
-            rows.append(dict(asdict(signal), **entry_metrics(signal, price)))
+            index = (signal.formed_at - context.bars[0].time) // STEP - 1
+            evidence = context.evidence(index, signal.side)
+            rows.append(dict(asdict(signal), **entry_metrics(signal, price), evidence=evidence))
     return rows
 
 
 def snapshot(symbol, bars, frames):
     trend = Alignment(frames)
     profiles = run_profiles(symbol, bars, trend)
+    context = EntryContext(bars)
+    end = bars[-1].time + STEP
     # 图表只需最近一天；均线用完整预热数据计算。
     closes = [b.close for b in bars]
     chart = [
         [b.time, b.open, b.close, b.low, b.high, *[fsum(closes[i - n + 1 : i + 1]) / n for n in (99, 20, 60)]]
         for i, b in enumerate(bars[-312:], len(bars) - 312)
     ]
-    return dict(
+    market = dict(
         symbol=symbol,
         close=bars[-1].close,
         chart=chart,
-        signals=signal_rows(profiles.pop("base")),
-        profiles={mode: signal_rows(groups) for mode, groups in profiles.items()},
+        signals=signal_rows(profiles.pop("base"), context),
+        profiles={mode: signal_rows(groups, context) for mode, groups in profiles.items()},
         trend=overview(bars, frames),
-        alignment=trend.at(bars[-1].time + STEP),
+        alignment=trend.at(end),
     )
+    if symbol.startswith("BTC"):
+        # 1H、4H 同向状态只在整点变化，合约复用同批 BTC 的历史方向。
+        market["hourly_alignment"] = {
+            t: trend.at(t) for t in range(end // HOUR * HOUR - 24 * HOUR, end + 1, HOUR)
+        }
+    return market
 
 
 class InvalidBacktest(ValueError):
@@ -107,11 +118,20 @@ class Strategy349Service:
             async with httpx.AsyncClient(timeout=9) as client:
                 bars = await feed.load(client, symbol, end, days)
                 frames = await feed.context(client, symbol, end, days)
+                btc_symbol = next((s for s in feed.symbols if s.startswith("BTC")), None)
+                btc_frames = None
+                if btc_symbol and symbol != btc_symbol:
+                    try:
+                        # BTC 仅供联动实验，单独限时，给原有回测保留响应时间。
+                        btc_frames = await asyncio.wait_for(feed.context(client, btc_symbol, end, days), 8)
+                    except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
+                        logger.warning("349 BTC 行情不可用，跳过联动实验", exc_info=True)
             if len(frames) != 2:
                 raise ValueError("回测缺少 1H 或 4H 数据")
-            result = await asyncio.to_thread(backtest, symbol, bars, frames)
+            result = await asyncio.to_thread(history_with_study, symbol, bars, frames, btc_frames)
             result["source"] = feed.source
-            self._history[key] = result
+            if symbol == btc_symbol or "btc" in result["entry_study"]["ABC"]:
+                self._history[key] = result
             return result
 
 
