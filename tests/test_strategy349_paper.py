@@ -1,0 +1,475 @@
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import app.services.strategy349_paper_runner as worker
+from app.api.v1.strategy349 import router
+from app.core.deps import get_current_user
+from app.models.strategy349_paper import Paper349Order, Paper349State, Paper349Run, Paper349Trade
+from app.schemas.strategy349_paper import Paper349Config
+from app.services.strategy349 import Signal
+from app.services.strategy349_market import Candle, STEP, SourceConfigError
+from app.services.strategy349_minutes import MINUTE
+from app.services.strategy349_paper import SIZE, accept, active, advance, new_book, ticket
+from app.services.strategy349_universe import THRESHOLD, liquid_contracts
+
+T = STEP * 10000
+AMOUNT = 200_000_000
+
+
+def test_exact_threshold_active_perpetual_quote_volume_no_top_limit():
+    contracts = [
+        dict(symbol=f"NEW{i}USDT", status="TRADING", contractType="PERPETUAL", quoteAsset="USDT")
+        for i in range(120)
+    ]
+    tickers = [
+        dict(symbol=c["symbol"], closeTime=T, quoteVolume=str(THRESHOLD + i), volume="0")
+        for i, c in enumerate(contracts)
+    ]
+    contracts[1]["status"] = "BREAK"
+    contracts[2]["contractType"] = "CURRENT_QUARTER"
+    contracts[3]["quoteAsset"] = "USDC"
+    tickers[4]["quoteVolume"] = "NaN"
+    tickers[5]["closeTime"] = T - 2 * STEP
+    tickers[0]["volume"] = "900000000"
+    data = liquid_contracts(dict(symbols=contracts), tickers, T)
+    assert list(data) == [f"NEW{i}USDT" for i in range(119, 5, -1)]
+    with pytest.raises(ValueError):
+        liquid_contracts(dict(symbols=contracts), tickers, T + 10 * STEP)
+
+
+def signal(d=1):
+    return Signal(
+        "NEWUSDT",
+        "D",
+        "long" if d == 1 else "short",
+        T - STEP,
+        100,
+        100 - 2 * d,
+        100 + 6 * d,
+        "测试",
+        status="confirmed",
+        confirmed_at=T,
+    )
+
+
+def bars(rows, d=1):
+    for i, (op, h, l, c) in enumerate(rows, 1):
+        if d == -1:
+            op, h, l, c = 200 - op, 200 - l, 200 - h, 200 - c
+        yield Candle(T + MINUTE * i, op, h, l, c, 10)
+
+
+RETEST = (101, 102, 99.5, 101)
+TARGET = (101, 107, 100.1, 106)
+WAIT = (101, 102, 100.1, 101)
+
+
+@pytest.mark.parametrize("d", [1, -1])
+def test_comparison_uses_next_minute_and_never_fills_confirmation_itself(d):
+    start = ticket(signal(d), AMOUNT, T + 12000)
+    assert start["start"] == T + MINUTE
+    candles = list(bars([RETEST, RETEST, TARGET], d))
+    first = advance(start, candles[:1])
+    assert first["direct"]["fill"] == T + MINUTE and first["retest"]["status"] == "pending"
+    last = advance(first, candles[1:])
+    assert last["retest"]["fill"] == T + 2 * MINUTE
+    assert last["direct"]["pnl"] == pytest.approx(SIZE * (0.06 - 0.0002 - 0.0007 * (1 + d * 0.06)))
+    assert not active(last)
+    with pytest.raises(ValueError):
+        advance(start, candles[1:])
+
+
+def test_common_expiration_and_post_only_rejection():
+    item = ticket(signal(), AMOUNT, T + 10)
+    result = advance(item, list(bars([WAIT] * 14 + [RETEST])))
+    assert result["retest"]["status"] == "unfilled" and result["direct"]["status"] == "tracking"
+    result = advance(item, list(bars([(100, 102, 99, 101), TARGET])))
+    assert result["direct"]["status"] == "rejected" and result["retest"]["status"] == "cancelled"
+    assert not active(result)
+
+
+def test_deduplicate_and_reserve_cash_for_both_arms():
+    book = new_book(T)
+    signals = [replace(signal(), symbol=f"COIN{i}USDT") for i in range(12)]
+    book["pool"] = {s.symbol: AMOUNT for s in signals}
+    accepted = accept(book, [], [signals[0], *signals], T + 5000)
+    assert len(accepted) == 10 and book["skipped"] == 3
+    assert not accept(book, accepted, [signals[0]], T + 6000)
+
+
+def test_paper_authentication():
+    api = FastAPI()
+    api.include_router(router)
+    client = TestClient(api)
+    assert client.get("/strategy-349/paper").status_code == 401
+    api.dependency_overrides[get_current_user] = lambda: object()
+    assert client.get("/strategy-349/paper?page=0").status_code == 422
+
+
+@pytest.fixture
+def database(tmp_path, monkeypatch):
+    db = create_engine("sqlite:///" + str(tmp_path / "paper.db"))
+    Paper349State.__table__.create(db)
+    Paper349Order.__table__.create(db)
+    monkeypatch.setattr(worker, "SessionLocal", sessionmaker(bind=db))
+    Paper349Run.__table__.create(db)
+    Paper349Trade.__table__.create(db)
+    monkeypatch.setattr(worker, "now_ms", lambda: T - 1)
+    yield db
+    db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_restart_duplicate_tick_pool_outage_and_settlement(database, monkeypatch):
+    run_id = worker.create_run(1, Paper349Config(name="测试"))["id"]
+    monkeypatch.setattr(worker, "now_ms", lambda: T + 10000)
+    series = list(bars([RETEST, WAIT, WAIT, TARGET]))
+
+    async def scan(client, minute, book, configs):
+        if minute != T:
+            raise SourceConfigError("异常")
+        book.update(pool={"NEWUSDT": AMOUNT}, scan_at=T)
+        return [signal()]
+
+    async def minutes(client, symbol, start, end):
+        assert symbol == "NEWUSDT"
+        return [b for b in series if start <= b.time < end]
+
+    monkeypatch.setattr(worker, "scan_candidates", scan)
+    monkeypatch.setattr(worker.binance_candles, "minutes", minutes)
+    runner = worker.Paper349Runner()
+    await runner.tick(T)
+    await runner.tick(T)
+    await runner.tick(T + 2 * MINUTE)
+    first = worker.paper_report(1, user_id=1, run_id=run_id)
+    assert len(first["orders"]) == 1 and "candles" not in first["orders"][0]
+    assert first["book"]["direct"]["positions"] == 1
+    await worker.Paper349Runner().tick(T + STEP)
+    await runner.tick(T + STEP + MINUTE)
+    finished = worker.paper_report(1, user_id=1, run_id=run_id)
+    assert finished["total"] == 1 and not finished["orders"] and finished["book"]["scan_error"]
+    assert finished["history"][0]["volume"] == AMOUNT
+    account = finished["book"]["direct"]
+    assert account["closed"] == 1 and account["wins"] == 1
+    assert account["realized"] == pytest.approx(finished["history"][0]["direct"]["pnl"])
+    assert finished["book"]["retest"]["unfilled"] == 1
+
+
+@pytest.mark.asyncio
+async def test_new_contract_in_both_scans_and_rollover(monkeypatch):
+    from app.services import strategy349_service as service
+    from app.services.strategy349_market import FOUR_HOURS, HOUR
+
+    first = "ALTUSDT"
+    second = "OTHERUSDT"
+    now = T
+
+    async def pool(end):
+        return {first if end == T else second: AMOUNT}
+
+    async def load(client, symbol, end, days):
+        assert symbol in (first, second)
+        return [Candle(end - i * STEP, 100, 101, 99, 100, 10) for i in range(888, 0, -1)]
+
+    async def frames(client, symbol, end, days):
+        return {
+            k: [Candle(end // k * k - i * k, 100, 101, 99, 100, 10) for i in range(150, 0, -1)]
+            for k in (HOUR, FOUR_HOURS)
+        }
+
+    checked = []
+
+    def observe(symbol, *args):
+        checked.append(symbol)
+
+    monkeypatch.setenv("STRATEGY349_MARKET_SOURCE", "binance")
+    monkeypatch.setattr(service, "closed_at", lambda: now)
+    monkeypatch.setattr(worker.binance_pool, "all_at", pool)
+    monkeypatch.setattr(worker.binance_candles, "load", load)
+    monkeypatch.setattr(worker.binance_candles, "context", frames)
+    monkeypatch.setattr(worker, "fresh_signal", observe)
+    api = service.Strategy349Service()
+    for symbol in (first, second):
+        response = await api.scan()
+        assert response["symbols"] == (symbol,) and response["markets"][0]["quote_volume"] == AMOUNT
+        book = new_book(now)
+        await worker.scan_candidates(None, now, book)
+        assert list(book["pool"]) == [symbol] and checked[-1] == symbol
+        now += STEP
+    with pytest.raises(service.InvalidBacktest):
+        await api.history(first, 7)
+
+
+def test_create_isolated_runs_and_validation(database):
+    app = FastAPI()
+    app.include_router(router)
+    user = SimpleNamespace(id=10)
+    app.dependency_overrides[get_current_user] = lambda: user
+    client = TestClient(app)
+    path = "/strategy-349/paper/runs"
+    assert client.get(path).json() == []
+    for values in (
+        dict(risk_pct=0),
+        dict(capital=-1),
+        dict(target=-1),
+        dict(modes=[]),
+        dict(modes=["market", "market"]),
+        dict(name="  "),
+        dict(modes=["bad"]),
+        dict(user_id=9),
+    ):
+        assert client.post(path, json={"name": "风险对照", **values}).status_code == 422
+    first = client.post(path, json={"name": "低风险", "capital": 1500, "modes": ["direct"]}).json()
+    second = client.post(path, json={"name": "组合", "capital": 5000, "modes": ["market", "retest"]}).json()
+    assert first["config"]["risk_pct"] == 0.1
+    assert first["id"] != second["id"]
+    assert client.get(path).json()[0]["equity"] == {"market": 5000, "retest": 5000}
+    control = path + "/" + str(first["id"])
+    detail = "/strategy-349/paper?run_id=" + str(first["id"])
+    assert client.patch(control, json={"status": "paused"}).json()["status"] == "paused"
+    assert client.get(detail).json()["book"]["direct"]["equity"] == 1500
+    user.id = 11
+    assert client.get(path).json() == []
+    assert client.get(detail).status_code == 404
+    assert client.patch(control, json={"status": "running"}).status_code == 404
+
+
+@pytest.mark.parametrize("d", [1, -1])
+@pytest.mark.parametrize("mode", ["rr", "usdt", "pct"])
+@pytest.mark.parametrize("entry", ["market", "direct", "retest"])
+def test_size_cost_and_realized_take_profit(d, mode, entry):
+    cfg = Paper349Config(name="参数", target_mode=mode, target=2, modes=[entry])
+    book = new_book(T, cfg.model_dump())
+    book["pool"] = {"NEWUSDT": AMOUNT}
+    (item,) = accept(book, [], [signal(d)], T + 2000)
+    # 第一根只触碰突破位，第二根穿价；第三根穿越各组目标。
+    rows = [(100.1, 100.2, 100, 100.1), (100.1, 100.2, 99.9, 100.1), (100.1, 120, 100, 110)]
+    result = advance(item, list(bars(rows, d)))[entry]
+    assert result["risk"] == pytest.approx(10.0)
+    assert 0 < result["size"] < 1000
+    assert result["status"] == "target"
+    goal = {"rr": 20, "usdt": 2, "pct": result["size"] * 0.02}[mode]
+    assert result["pnl"] == pytest.approx(goal)
+
+
+@pytest.mark.asyncio
+async def test_multiple_runs_share_data_pause_keeps_existing_orders(database, monkeypatch):
+    a = worker.create_run(1, Paper349Config(name="多", capital=1000, modes=["direct"]))["id"]
+    b = worker.create_run(1, Paper349Config(name="双向", capital=3000, modes=["market"]))["id"]
+    scans = []
+    requests = []
+
+    async def scan(client, minute, book, configs):
+        scans.append(minute)
+        book.update(pool={"NEWUSDT": AMOUNT}, scan_at=minute)
+        return [replace(signal(), formed_at=minute - STEP, confirmed_at=minute)]
+
+    async def minutes(client, symbol, start, end):
+        requests.append((symbol, start, end))
+        return list(bars([RETEST, TARGET, WAIT, WAIT]))
+
+    monkeypatch.setattr(worker, "scan_candidates", scan)
+    monkeypatch.setattr(worker.binance_candles, "minutes", minutes)
+    runner = worker.Paper349Runner()
+    monkeypatch.setattr(worker, "now_ms", lambda: T + 5000)
+    await runner.tick(T)
+    worker.control_run(1, a, "paused")
+    monkeypatch.setattr(worker, "now_ms", lambda: T + STEP + 5000)
+    await runner.tick(T + STEP)
+    assert scans == [T, T + STEP] and len(requests) == 1
+    left = worker.paper_report(1, user_id=1, run_id=a)
+    right = worker.paper_report(1, user_id=1, run_id=b)
+    assert left["book"]["attempts"] == 1 and right["book"]["attempts"] == 2
+    assert left["book"]["direct"]["closed"] == right["book"]["market"]["closed"] == 1
+    assert left["history"][0]["direct"]["risk"] == pytest.approx(1.0)
+    assert right["history"][0]["market"]["risk"] == pytest.approx(3.0)
+    assert not left["orders"] and len(right["orders"]) == 1
+    assert worker.control_run(1, a, "running")["status"] == "running"
+
+
+def test_custom_target_hit_before_limit_cancels_both_modes():
+    cfg = Paper349Config(name="小目标", target_mode="usdt", target=2)
+    book = new_book(T, cfg.model_dump())
+    book["pool"] = {"NEWUSDT": AMOUNT}
+    (item,) = accept(book, [], [signal()], T + 2000)
+    result = advance(item, list(bars([(101, 101, 100, 101), RETEST])))
+    assert result["direct"]["status"] == result["retest"]["status"] == "cancelled"
+
+
+def test_size_ceiling_and_side_filter_change_actual_net_target():
+    cfg = Paper349Config(
+        name="小仓位",
+        capital=1200,
+        risk_pct=1,
+        size_pct=5,
+        side="short",
+        target_mode="rr",
+        target=2,
+        modes=["direct"],
+    )
+    book = new_book(T, cfg.model_dump())
+    book["pool"] = {"NEWUSDT": AMOUNT}
+    (item,) = accept(book, [], [signal(1), signal(-1)], T + 5000)
+    assert item["signal"]["side"] == "short" and book["skipped"] == 0
+    row = advance(item, list(bars([RETEST, TARGET], -1)))["direct"]
+    assert row["size"] == pytest.approx(60)
+    assert 0 < row["risk"] < 12
+    assert row["pnl"] == pytest.approx(2 * row["risk"])
+
+
+def test_pause_during_scan_and_resume_does_not_admit_old_signal(database, monkeypatch):
+    run_id = worker.create_run(7, Paper349Config(name="并发暂停"))["id"]
+    key, last, book, _, ready = worker.load_states(T)[0]
+    assert ready
+    book["pool"] = {"NEWUSDT": AMOUNT}
+    monkeypatch.setattr(worker, "now_ms", lambda: T + 20000)
+    worker.control_run(7, run_id, "paused")
+    worker.control_run(7, run_id, "running")
+    worker.commit_tick(key, last, T, book, {}, [signal()])
+    assert not worker.paper_report(1, user_id=7, run_id=run_id)["orders"]
+
+
+@pytest.mark.asyncio
+async def test_empty_system_does_not_launch_or_scan_and_legacy_record_is_retained(database, monkeypatch):
+    async def no_scan(*args):
+        pytest.fail("未创建模拟盘时不应扫描")
+
+    monkeypatch.setattr(worker, "scan_candidates", no_scan)
+    await worker.Paper349Runner().tick(T)
+    assert worker.list_runs(1) == []
+    old_book = new_book(T - STEP)
+    old_book.pop("config")
+    old_item = ticket(signal(), AMOUNT, T + 1)
+    old_item.pop("plans")
+    with worker.SessionLocal() as db:
+        db.add(Paper349State(id=1, minute=T, snapshot=old_book))
+        db.add(Paper349Order(symbol="NEWUSDT", confirmed_at=T, status="open", detail=old_item))
+        db.commit()
+
+    async def legacy_minutes(*args):
+        return list(bars([RETEST, TARGET, WAIT, WAIT]))
+
+    monkeypatch.setattr(worker.binance_candles, "minutes", legacy_minutes)
+    await worker.Paper349Runner().tick(T + STEP)
+    result = worker.paper_report(1)
+    assert result["status"] == "legacy" and result["total"] == 1
+    assert result["book"]["direct"]["closed"] == 1
+    assert not worker.load_states(T + 2 * STEP)
+
+
+def test_pool_defaults_and_normalization(database):
+    payload = Paper349Config(name="默认盘")
+    assert payload.min_quote_volume == THRESHOLD and payload.excluded_symbols == []
+    cfg = Paper349Config(
+        name="定制盘",
+        min_quote_volume=50_000_000,
+        excluded_symbols=[" btc ", "BTCUSDT", "Eth/USDT", "1000pepe", "币安人生usdt"],
+    )
+    expected = ["BTCUSDT", "ETHUSDT", "1000PEPEUSDT", "币安人生USDT"]
+    assert cfg.excluded_symbols == expected
+    run = worker.create_run(2, cfg)
+    report = worker.paper_report(1, user_id=2, run_id=run["id"])
+    assert report["threshold"] == 50_000_000
+    assert report["config"]["excluded_symbols"] == expected
+    for args in (
+        dict(min_quote_volume=-1),
+        dict(min_quote_volume=1.5),
+        dict(excluded_symbols=["USDT"]),
+        dict(excluded_symbols=["BTC ETH"]),
+        dict(excluded_symbols=["BTC/USDC"]),
+    ):
+        with pytest.raises(ValueError):
+            Paper349Config(name="输入异常", **args)
+
+
+@pytest.mark.asyncio
+async def test_custom_pools_share_scan_but_filter_separately(database, monkeypatch):
+    from app.services.strategy349_market import HOUR, FOUR_HOURS
+
+    low = worker.create_run(
+        8, Paper349Config(name="低门槛", min_quote_volume=50_000_000, excluded_symbols=["BTC", "ALL"])
+    )["id"]
+    high = worker.create_run(
+        9, Paper349Config(name="高门槛", min_quote_volume=150_000_000, excluded_symbols=["ALL", "FAIL"])
+    )["id"]
+    amounts = {
+        "ALLUSDT": 500_000_000,
+        "BTCUSDT": 200_000_000,
+        "BOUNDUSDT": 150_000_000,
+        "FAILUSDT": 130_000_000,
+        "LOWUSDT": 80_000_000,
+        "EQUALUSDT": 50_000_000,
+    }
+    loaded = []
+
+    async def pool(end):
+        return amounts
+
+    async def load(client, symbol, end, days):
+        loaded.append(symbol)
+        if symbol == "FAILUSDT":
+            raise ValueError("模拟缺口")
+        return []
+
+    async def frames(*args):
+        return {HOUR: [], FOUR_HOURS: []}
+
+    monkeypatch.setattr(worker.binance_pool, "all_at", pool)
+    monkeypatch.setattr(worker.binance_candles, "load", load)
+    monkeypatch.setattr(worker.binance_candles, "context", frames)
+    monkeypatch.setattr(worker, "fresh_signal", lambda symbol, *args: replace(signal(), symbol=symbol))
+    monkeypatch.setattr(worker, "now_ms", lambda: T + 1000)
+    await worker.Paper349Runner().tick(T)
+    assert sorted(loaded) == sorted(["BTCUSDT", "BOUNDUSDT", "FAILUSDT", "LOWUSDT"])
+    left = worker.paper_report(1, user_id=8, run_id=low)
+    right = worker.paper_report(1, user_id=9, run_id=high)
+    assert list(left["book"]["pool"]) == ["BOUNDUSDT", "FAILUSDT", "LOWUSDT"]
+    assert left["book"]["failed"] == ["FAILUSDT"]
+    assert list(right["book"]["pool"]) == ["BTCUSDT"] and right["book"]["failed"] == []
+    assert {o["signal"]["symbol"] for o in left["orders"]} == {"BOUNDUSDT", "LOWUSDT"}
+    assert [o["signal"]["symbol"] for o in right["orders"]] == ["BTCUSDT"]
+    assert set(await worker.binance_pool.at(T)) == {"ALLUSDT", "BTCUSDT", "BOUNDUSDT", "FAILUSDT"}
+
+
+@pytest.mark.asyncio
+async def test_raw_volume_cache_not_constrained_by_first_request(monkeypatch):
+    import httpx
+    from app.services import strategy349_universe as source
+
+    calls = []
+    real_client = httpx.AsyncClient
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/exchangeInfo"):
+            return httpx.Response(
+                200,
+                json=dict(
+                    symbols=[
+                        dict(symbol=s, quoteAsset="USDT", contractType="PERPETUAL", status="TRADING")
+                        for s in ("LOWUSDT", "EQUALUSDT", "HIGHUSDT")
+                    ]
+                ),
+            )
+        return httpx.Response(
+            200,
+            json=[
+                dict(symbol=s, quoteVolume=v, closeTime=T)
+                for s, v in [("LOWUSDT", 50_000_000), ("EQUALUSDT", THRESHOLD), ("HIGHUSDT", AMOUNT)]
+            ],
+        )
+
+    monkeypatch.setattr(
+        source.httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(handler))
+    )
+    pool = source.BinancePool()
+    assert list(await pool.at(T)) == ["HIGHUSDT"]
+    assert list(await pool.all_at(T)) == ["HIGHUSDT", "EQUALUSDT", "LOWUSDT"]
+    assert len(calls) == 2
+    assert source.select_contracts(await pool.all_at(T), {}) == {"HIGHUSDT": AMOUNT}
