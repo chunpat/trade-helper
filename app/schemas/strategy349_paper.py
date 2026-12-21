@@ -19,9 +19,11 @@ class Paper349Config(BaseModel):
     max_positions: int = Field(default=3, ge=1, le=50)
     target_mode: Literal["strategy", "rr", "usdt", "pct"] = "strategy"
     target: float = Field(default=2, gt=0, le=1e9)
-    modes: List[Literal["direct", "retest", "market"]] = Field(
-        default_factory=lambda: ["direct", "retest"], min_length=1, max_length=3
+    # 默认单账本。旧版客户端显式传入的对照模式保留原记账语义。
+    modes: List[Literal["portfolio", "direct", "retest", "market"]] = Field(
+        default_factory=lambda: ["portfolio"], min_length=1, max_length=3
     )
+    entry_mode: Literal["auto", "direct", "retest", "market"] = "auto"
     side: Literal["both", "long", "short"] = "both"
 
     min_quote_volume: int = Field(default=THRESHOLD, ge=0, le=10**15, strict=True)
@@ -41,6 +43,8 @@ class Paper349Config(BaseModel):
 
     @model_validator(mode="after")
     def validate_parameters(self):
+        if "portfolio" in self.modes and len(self.modes) != 1:
+            raise ValueError("组合账户不能与旧对照模式混用")
         if len(set(self.modes)) != len(self.modes):
             raise ValueError("同一入场模式只能选一次")
         if self.target_mode in ("rr", "pct") and self.target > 100:

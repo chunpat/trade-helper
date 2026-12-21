@@ -1,7 +1,7 @@
 """349 独立模拟盘及多模式前向实验。只消费已收盘的公开行情，无任何交易所账户依赖。"""
 
 from dataclasses import asdict
-from typing import List, Optional
+from typing import List
 
 from app.services.strategy349 import (
     ORIGINAL,
@@ -26,21 +26,25 @@ CLOCK = scaled(ORIGINAL, MINUTE)
 LIFETIME = CLOCK.wait_bars + CLOCK.max_hold("managed") - 1
 ARMS = ("direct", "retest")
 ACTIVE = ("waiting", "pending", "tracking")
+# 自动入场仅决定订单类型，五种战法共享同一账户。
+ENTRY_BY_KIND = {"A": "direct", "B": "retest", "C": "retest", "D": "direct", "E": "market"}
 
 
-def fresh_signal(symbol: str, bars: List[Candle], trend, market) -> Optional[Signal]:
-    """只接收最新一根刚确认的形态，不把历史交易补录为模拟成交。"""
+def fresh_signals(symbol: str, bars: List[Candle], trend, market) -> List[Signal]:
+    """只接收当根刚确认的机会。顺势用市场广度过滤，反转用震荡区间过滤。"""
     end = bars[-1].time + STEP
     groups = setup_groups(symbol, bars, trend, ORIGINAL.window(), start=len(bars) - 1 - ORIGINAL.wait_bars)
     context = EntryContext(bars)
-    for entries in groups.values():
-        eligible = [(i, s) for i, s in entries if s.kind in ("A", "D", "E") and s.formed_at < end]
-        candidates = cycle_variants(context, trend, ORIGINAL, eligible)["combined"]
-        for i, signal in market_variants(bars, candidates, market)["selective"]:
-            confirmed_open(signal, bars[i + 1 :], "space", ORIGINAL)
-            if signal.status == "confirmed" and signal.confirmed_at == end:
-                return signal
-    return None
+    eligible = [(i, s) for entries in groups.values() for i, s in entries if s.formed_at < end]
+    combined = cycle_variants(context, trend, ORIGINAL, eligible)["combined"]
+    candidates = market_variants(bars, combined, market).get("selective", [])
+    candidates.extend((i, s) for i, s in combined if s.kind in ("B", "C"))
+    confirmed = []
+    for i, signal in candidates:
+        confirmed_open(signal, bars[i + 1 :], "space", ORIGINAL)
+        if signal.status == "confirmed" and signal.confirmed_at == end:
+            confirmed.append(signal)
+    return confirmed
 
 
 def ticket(signal: Signal, volume: float, observed: int, plans=None) -> dict:
@@ -55,7 +59,10 @@ def ticket(signal: Signal, volume: float, observed: int, plans=None) -> dict:
         expires=start + CLOCK.wait_bars * MINUTE,
         candles=[],
         plans=plans,
-        **{arm: dict(status="waiting" if arm == "retest" else "pending") for arm in plans},
+        **{
+            arm: dict(status="waiting" if plan.get("entry_mode", arm) == "retest" else "pending")
+            for arm, plan in plans.items()
+        },
     )
 
 
@@ -148,7 +155,7 @@ def advance(item: dict, new_bars: List[Candle]) -> dict:
     updated = dict(item, candles=bars, mark=bars[-1].close, mark_at=bars[-1].time + MINUTE)
     for arm, plan in item.get("plans", {a: dict(cap=SIZE) for a in ARMS}).items():
         if item[arm]["status"] in ACTIVE:
-            updated[arm] = simulate(item["signal"], bars, arm, plan)
+            updated[arm] = simulate(item["signal"], bars, plan.get("entry_mode", arm), plan)
     if not active(updated):
         updated.pop("candles")
     return updated
@@ -177,6 +184,18 @@ def new_book(minute: int, config=None) -> dict:
             sides={s: dict(closed=0, realized=0.0) for s in ("long", "short")},
         )
 
+    ledgers = {arm: account() for arm in config["modes"]}
+    if "portfolio" in ledgers:
+        entry = config.get("entry_mode", "auto")
+        ledgers["portfolio"].update(
+            reserved=0.0,
+            available=capital,
+            strategies={
+                kind: dict(entry_mode=default if entry == "auto" else entry, attempts=0, closed=0,
+                           wins=0, realized=0.0, floating=0.0, positions=0, pending=0)
+                for kind, default in ENTRY_BY_KIND.items()
+            },
+        )
     return dict(
         since=minute,
         config=config,
@@ -185,8 +204,35 @@ def new_book(minute: int, config=None) -> dict:
         pool={},
         scan_at=None,
         failed=[],
-        **{arm: account() for arm in config["modes"]},
+        **ledgers,
     )
+
+
+def reserved_amount(item, arm):
+    leg = item[arm]
+    if leg["status"] == "tracking":
+        return leg.get("size", SIZE)
+    if leg["status"] in ("waiting", "pending"):
+        return item["plans"][arm]["cap"]
+    return 0.0
+
+
+def update_portfolio(book, current):
+    """挂单按预留上限占用，成交后只占实际名义金额。浮盈不用于扩大新单。"""
+    account = book["portfolio"]
+    reserved = sum(reserved_amount(item, "portfolio") for item in current)
+    balance = book["config"]["capital"] + account["realized"]
+    account.update(reserved=reserved, available=max(0.0, balance - reserved))
+    for stats in account["strategies"].values():
+        stats.update(positions=0, pending=0, floating=0.0)
+    for item in current:
+        stats = account["strategies"][item["signal"]["kind"]]
+        leg = item["portfolio"]
+        if leg["status"] == "tracking":
+            stats["positions"] += 1
+            stats["floating"] += leg["pnl"]
+        elif leg["status"] in ("pending", "waiting"):
+            stats["pending"] += 1
 
 
 def account_tick(book, changes, current):
@@ -202,6 +248,11 @@ def account_tick(book, changes, current):
                 account["unfilled"] += 1
                 continue
             account["wins"] += int(result["pnl"] > 0)
+            if arm == "portfolio":
+                stats = account["strategies"][new["signal"]["kind"]]
+                stats["wins"] += int(result["pnl"] > 0)
+                stats["closed"] += 1
+                stats["realized"] += result["pnl"]
             for group in (account, account["sides"][new["signal"]["side"]]):
                 group["closed"] += 1
                 group["realized"] += result["pnl"]
@@ -213,21 +264,24 @@ def account_tick(book, changes, current):
         account["equity"] = equity
         account["peak"] = max(account["peak"], equity)
         account["drawdown"] = max(account["drawdown"], 100 * (1 - equity / account["peak"]))
+        if arm == "portfolio":
+            update_portfolio(book, current)
 
 
 def accept(book, current, signals, observed):
-    """各模式共用样本，独立预留资金；同币的所有模式结束后再接下一笔。"""
+    """新盘只预留一次资金，所有战法共享持仓上限，旧对照盘沿用分组账本。"""
     config = book["config"]
     modes = config["modes"]
     occupied = {x["signal"]["symbol"] for x in current}
     balances = {a: config["capital"] + book[a]["realized"] for a in modes}
     free = {
-        a: balances[a]
-        - sum(x[a].get("size", x["plans"][a]["cap"]) for x in current if x[a]["status"] in ACTIVE)
+        a: balances[a] - sum(reserved_amount(x, a) for x in current)
         for a in modes
     }
     added = []
     for signal in signals:
+        if "portfolio" not in modes and signal.kind not in ("A", "D", "E"):
+            continue
         if config.get("side", "both") not in ("both", signal.side):
             continue
         if (
@@ -242,6 +296,10 @@ def accept(book, current, signals, observed):
             balance = balances[arm]
             cap = min(free[arm], balance * config.get("size_pct", 10) / 100)
             plans[arm] = dict(cap=cap)
+            if arm == "portfolio":
+                stats = book[arm]["strategies"][signal.kind]
+                plans[arm]["entry_mode"] = stats["entry_mode"]
+                stats["attempts"] += 1
             if "risk_pct" in config:
                 plans[arm].update(
                     budget=balance * config["risk_pct"] / 100,
@@ -253,4 +311,6 @@ def accept(book, current, signals, observed):
         added.append(ticket(signal, book["pool"][signal.symbol], observed, plans))
         occupied.add(signal.symbol)
         book["attempts"] += 1
+    if "portfolio" in modes:
+        update_portfolio(book, [*current, *added])
     return added

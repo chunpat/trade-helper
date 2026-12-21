@@ -212,7 +212,7 @@ api.interceptors.response.use(
 )
 
 export const strategy349 = {
-  paper(page = 1, runId = 0) { return api.get('/strategy-349/paper', { params: { page, run_id: runId } }) },
+  paper(page = 1, runId = 0, days = 1) { return api.get('/strategy-349/paper', { params: { page, run_id: runId, days } }) },
   paperUniverse() { return api.get('/strategy-349/paper/universe', { timeout: 12000 }) },
   paperRuns() { return api.get('/strategy-349/paper/runs') },
   startPaper(params) { return api.post('/strategy-349/paper/runs', params) },

@@ -12,7 +12,7 @@
       <el-form label-position="top" :disabled="busy" @submit.prevent>
         <div class="grid">
           <el-form-item label="模拟盘名称"><el-input v-model="form.name" maxlength="48" placeholder="例如 · 短线验证 01" /></el-form-item>
-          <el-form-item label="每种模式初始资金（USDT）">
+          <el-form-item label="账户初始资金（USDT）">
             <el-input-number v-model="form.capital" :min="10" :max="1e9" :step="100" :precision="2" controls-position="right" />
           </el-form-item>
         </div>
@@ -51,13 +51,17 @@
             <p v-if="unmatched.length">当前快照未匹配 {{ unmatched.join('、') }}，仍会保留排除设置。</p>
           </template>
         </section>
-        <el-form-item label="入场模式 · 可多选">
-          <el-checkbox-group v-model="form.modes">
-            <el-checkbox v-for="(label, id) in names" :key="id" :value="id" :label="label" />
-          </el-checkbox-group>
-          <p>各模式用独立本金跟踪同一批信号，收益分别统计。市价模式使用生效后首根 1 分钟线开盘价。</p>
-        </el-form-item>
+        <section class="filters">
+          <b>五种战法全部启用 · 共用一个账户</b>
+          <p>均线回踩、背离反转、二次回踩、缩量回撤、突破回测。每笔机会只执行一次，同币有挂单或持仓时不叠加。</p>
+          <p v-if="form.entry_mode === 'auto'">自动入场时，均线回踩和缩量回撤直接挂单，背离反转和二次回踩等二次确认，突破回测用市价。</p>
+        </section>
         <div class="grid">
+          <el-form-item label="入场方式">
+            <el-select v-model="form.entry_mode">
+              <el-option v-for="(label, key) in entries" :key="key" :label="label" :value="key" />
+            </el-select>
+          </el-form-item>
           <el-form-item label="交易方向">
             <el-select v-model="form.side">
               <el-option v-for="(label, key) in sides" :key="key" :label="label" :value="key" />
@@ -87,7 +91,7 @@
         <p>每单计划亏损预算 {{ amount(risk) }} U · 仓位最多 {{ amount(cap) }} U</p>
         <p>{{ targetNote }}</p>
       </div>
-      <p>按已结算余额、止损距离和费用计算仓位，不加杠杆。跳空可能超出预算。启动后参数锁定，可复制新盘做对照。</p>
+      <p>按已结算余额、止损距离和费用计算仓位，不加杠杆。跳空可能超出预算。每次启动都会创建独立账户，原盘继续运行。</p>
       <el-alert v-if="error" type="error" :title="error" :closable="false" />
     </div>
     <template #footer>
@@ -103,7 +107,7 @@ import { strategy349 } from '@/api'
 
 import { defaultVolume, formatVolume, parseExclusions, eligibleSymbols } from '@/utils/strategy349Pool.mjs'
 
-defineProps({ names: Object, sides: Object, goals: Object, lastConfig: Object })
+defineProps({ entries: Object, sides: Object, goals: Object, lastConfig: Object })
 const source = ref('初始参数')
 const emit = defineEmits(['started'])
 const opened = ref(false)
@@ -123,7 +127,7 @@ const targetNote = computed(() => {
   return '止盈价沿用 349 原策略。修改止盈只影响退出，候选信号仍按原规则筛选。'
 })
 const valid = computed(() => !validation.value && Number.isSafeInteger(form.value.min_quote_volume) &&
-  form.value.min_quote_volume >= 0 && form.value.name?.trim() && form.value.modes?.length &&
+  form.value.min_quote_volume >= 0 && form.value.name?.trim() && form.value.entry_mode &&
   ['capital', 'risk_pct', 'size_pct', 'max_positions', 'target'].every(k => Number.isFinite(form.value[k]) && form.value[k] > 0))
 function changeTarget(mode) {
   form.value.target = ({ rr: 2, usdt: 10, pct: 1, strategy: 2 })[mode]
@@ -163,9 +167,9 @@ async function previewPool() {
 }
 function apply(config, label) {
   const defaults = { capital: 10000, risk_pct: 0.1, size_pct: 10, max_positions: 3, target_mode: 'strategy', target: 2,
-    side: 'both', modes: ['direct', 'retest'], min_quote_volume: defaultVolume, excluded_symbols: [] }
+    side: 'both', entry_mode: 'auto', min_quote_volume: defaultVolume, excluded_symbols: [] }
   const values = { ...defaults, ...config }
-  form.value = { ...values, name: form.value.name, modes: [...values.modes] }
+  form.value = { ...values, name: form.value.name, modes: ['portfolio'] }
   excludeText.value = values.excluded_symbols.join(', ')
   source.value = label
   error.value = ''

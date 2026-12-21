@@ -19,9 +19,10 @@ from app.services.strategy349_paper import (
     account_tick,
     active,
     advance,
-    fresh_signal,
+    fresh_signals,
     new_book,
 )
+from app.services.strategy349_performance import performance, record_performance
 from app.services.strategy349_trend import Alignment
 from app.services.strategy349_universe import THRESHOLD, binance_pool, select_contracts
 
@@ -43,7 +44,16 @@ def describe(state):
     return dict(id=state.id, status=state.status, config=config)
 
 
+def running_ms(row, now):
+    """统计接收信号的启用时长，扣除暂停时间，不按交易次数推算。"""
+    if "portfolio" not in row.snapshot:
+        return None
+    end = now if row.status == "running" else row.changed_at
+    return max(0, end - row.snapshot["since"] - row.snapshot.get("paused_ms", 0))
+
+
 def list_runs(user_id):
+    now = now_ms()
     with SessionLocal() as db:
         available = db.query(Paper349Run).filter_by(user_id=user_id).order_by(Paper349Run.id.desc()).all()
         old = db.get(Paper349State, 1)
@@ -53,6 +63,11 @@ def list_runs(user_id):
             dict(
                 describe(row),
                 minute=row.minute,
+                since=row.snapshot["since"],
+                running_ms=running_ms(row, now),
+                positions=row.snapshot.get("portfolio", {}).get("positions"),
+                closed=row.snapshot.get("portfolio", {}).get("closed"),
+                drawdown=row.snapshot.get("portfolio", {}).get("drawdown"),
                 attempts=row.snapshot["attempts"],
                 equity={a: row.snapshot[a]["equity"] for a in describe(row)["config"]["modes"]},
             )
@@ -83,8 +98,12 @@ def control_run(user_id, run_id, status):
         if not state:
             return None
         if state.status != status:
+            changed = now_ms()
+            if status == "running" and "portfolio" in state.snapshot:
+                paused = state.snapshot.get("paused_ms", 0) + max(0, changed - state.changed_at)
+                state.snapshot = dict(state.snapshot, paused_ms=paused)
             state.status = status
-            state.changed_at = now_ms()
+            state.changed_at = changed
             db.commit()
         return describe(state)
 
@@ -124,8 +143,12 @@ def commit_tick(run_id, previous, minute, book, updates, signals):
     with SessionLocal() as db:
         model = Paper349Run if run_id else Paper349State
         state = db.query(model).filter_by(id=run_id or 1).with_for_update().first()
-        if state is None or state.minute != previous:
+        if state is None or state.minute != previous or minute <= previous:
             return
+        # 网络请求期间可能发生暂停再恢复，以持锁后读到的累计暂停时间为准。
+        if "portfolio" in book:
+            book["paused_ms"] = state.snapshot.get("paused_ms", 0)
+        record_performance(db, run_id, state, book, minute, order_query(db, run_id))
         current = []
         for key, item in updates.items():
             opened = active(item)
@@ -154,7 +177,7 @@ def commit_tick(run_id, previous, minute, book, updates, signals):
         db.commit()
 
 
-def paper_report(page: int, size: int = 30, *, user_id=None, run_id=0):
+def paper_report(page: int, size: int = 30, *, user_id=None, run_id=0, days=1):
     with SessionLocal() as db:
         if run_id:
             state = db.query(Paper349Run).filter_by(id=run_id, user_id=user_id).first()
@@ -183,6 +206,7 @@ def paper_report(page: int, size: int = 30, *, user_id=None, run_id=0):
             threshold=meta["config"].get("min_quote_volume", THRESHOLD),
             minute=state.minute,
             book=state.snapshot,
+            performance=performance(db, run_id, state, order_query(db, run_id), days),
             orders=rows(query.filter_by(status="open")),
             history=rows(done.offset((page - 1) * size).limit(size)),
             total=done.count(),
@@ -191,7 +215,7 @@ def paper_report(page: int, size: int = 30, *, user_id=None, run_id=0):
 
 
 async def scan_candidates(client, end, book, configs=None):
-    # 16 币只用于原版市场方向基准，所有达标永续均独立识别 A、D、E。
+    # 16 币只用于市场方向基准，所有达标永续均独立识别五种战法。
     # 多盘取并集只扫描一次，不能用高门槛盘缩小其他盘的候选范围。
     all_amounts = await binance_pool.all_at(end)
     wanted = set()
@@ -220,7 +244,7 @@ async def scan_candidates(client, end, book, configs=None):
         try:
             bars = await feed.load(client, symbol, end, 1)
             trend = references.get(symbol) or await alignment(symbol)
-            return fresh_signal(symbol, bars, trend, market)
+            return fresh_signals(symbol, bars, trend, market)
         except Exception:
             book["failed"].append(symbol)
             logger.warning("349 模拟盘跳过数据不足的合约 %s", symbol, exc_info=True)
@@ -237,7 +261,7 @@ async def scan_candidates(client, end, book, configs=None):
     try:
         done, pending = await asyncio.wait(tasks.values(), timeout=200)
         book["failed"].extend(s for s, t in tasks.items() if t in pending)
-        return [t.result() for t in tasks.values() if t in done and t.result() is not None]
+        return [s for t in tasks.values() if t in done for s in (t.result() or [])]
     finally:
         for task in tasks.values():
             if not task.done():
@@ -249,7 +273,23 @@ def apply_scan(book, scan, signals):
     """只把本盘达标的合约、故障和机会写入快照。已有订单单独推进。"""
     pool = select_contracts(scan["pool"], book["config"])
     book.update({**scan, "pool": pool, "failed": [s for s in scan.get("failed", []) if s in pool]})
-    return [signal for signal in signals if signal.symbol in pool]
+    # 同币同一轮只交给一个战法。先过滤方向，再按形成时间、战法代码选取。
+    portfolio = "portfolio" in book
+    side = book["config"].get("side", "both")
+    selected = {}
+    for signal in signals:
+        if signal.symbol not in pool:
+            continue
+        if portfolio:
+            if side not in ("both", signal.side):
+                continue
+            prior = selected.get(signal.symbol)
+            if prior and (prior.formed_at, prior.kind) <= (signal.formed_at, signal.kind):
+                continue
+            selected[signal.symbol] = signal
+        elif signal.kind in ("A", "D", "E"):
+            selected.setdefault(signal.symbol, signal)
+    return [selected[symbol] for symbol in pool if symbol in selected]
 
 
 async def settle(client, minute, book, orders, cache):

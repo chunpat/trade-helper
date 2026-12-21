@@ -43,10 +43,13 @@ async def history(
 
 @router.get("/paper")
 def paper(
-    page: int = Query(1, ge=1, le=100000), run_id: int = Query(0, ge=0), user=Depends(get_current_user)
+    page: int = Query(1, ge=1, le=100000),
+    run_id: int = Query(0, ge=0),
+    days: int = Query(1, ge=0, le=30),
+    user=Depends(get_current_user),
 ):
     """run_id=0 只读兼容原来的共享盘。"""
-    result = paper_report(page, user_id=user.id if run_id else None, run_id=run_id)
+    result = paper_report(page, user_id=user.id if run_id else None, run_id=run_id, days=days)
     if result is None:
         raise HTTPException(404, "找不到模拟盘")
     return result
