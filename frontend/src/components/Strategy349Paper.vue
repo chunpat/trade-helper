@@ -10,40 +10,49 @@
         <el-button type="primary" @click="launcher.open(runs.length + 1)">新建模拟盘</el-button>
       </div>
     </header>
-    <strategy349-launch ref="launcher" :names="names" :sides="sides" :goals="goals" :last-config="runs.find(run => run.id)?.config" @started="choose" />
+    <strategy349-launch ref="launcher" :entries="entries" :sides="sides" :goals="goals" :last-config="runs.find(run => run.id)?.config" @started="choose" />
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
     <div v-if="!runs.length && !error && !loading" class="card empty">
-      <h3>启动第一组模拟交易</h3>
-      <p>先设置资金、每单风险和止盈目标。可同时验证直接挂单、二次确认和市价入场，也可以用不同参数启动多个盘。</p>
+      <h3>启动第一个模拟账户</h3>
+      <p>每个盘自动运行全部五种战法，共用一份本金。可以用不同启动时间和参数同时运行多个盘。</p>
       <el-button type="primary" plain @click="launcher.open(1)">设置启动参数</el-button>
     </div>
     <div v-if="runs.length" class="runs" aria-label="选择模拟盘">
       <button v-for="run in runs" :key="run.id" :aria-pressed="selected === run.id" @click="choose(run.id)">
         <strong>{{ run.config.name }} <small>#{{ run.id }}</small></strong>
-        <small>{{ stateNames[run.status] }} · {{ money(run.config.capital) }} U · {{ run.attempts }} 次信号</small>
-        <small>24h &gt; {{ formatVolume(run.config.min_quote_volume ?? defaultVolume) }} · 排除 {{ run.config.excluded_symbols?.length || 0 }} 个</small>
-        <span>
-          <b v-for="key in run.config.modes" :key="key" :class="tone(run.equity[key] - run.config.capital)">
+        <small>{{ run.status === 'running' && now - (run.minute || run.since) > 150000 ? '记账延迟' : stateNames[run.status] }} · {{ time(run.since) }} 启动</small>
+        <small v-if="run.id">24h &gt; {{ formatVolume(run.config.min_quote_volume) }} · 排除 {{ run.config.excluded_symbols?.length || 0 }} 个</small>
+        <template v-if="run.equity.portfolio != null">
+          <small>已启用 {{ duration(run) }} · 持仓 {{ run.positions }} · 已平 {{ run.closed }}</small>
+          <span><strong>{{ money(run.equity.portfolio) }} U</strong>
+            <b :class="tone(run.equity.portfolio - run.config.capital)">{{ signed(100 * (run.equity.portfolio / run.config.capital - 1)) }}%</b>
+          </span>
+          <small>本金 {{ money(run.config.capital) }} U · 最大回撤 {{ numberPct(run.drawdown) }}</small>
+        </template>
+        <template v-else>
+          <small>旧版独立对照 · {{ money(run.config.capital) }} U / 组</small>
+          <span><b v-for="key in run.config.modes" :key="key" :class="tone(run.equity[key] - run.config.capital)">
             {{ names[key].slice(0,1) }} {{ signed(100 * (run.equity[key] / run.config.capital - 1)) }}%
-          </b>
-        </span>
+          </b></span>
+        </template>
       </button>
     </div>
     <template v-if="book">
       <header>
         <div>
-          <h3>{{ config.name }}</h3>
-          <p class="pool-rule">24 小时成交额 &gt; {{ formatVolume(data.threshold) }} · 排除 {{ exclusions }}</p>
+          <h3>{{ config.name }} <el-tag size="small" :type="portfolio ? 'success' : 'info'">{{ portfolio ? '五种战法全开' : '旧版独立对照' }}</el-tag></h3>
+          <p class="pool-rule"><template v-if="portfolio">{{ entries[config.entry_mode] }} · </template>24 小时成交额 &gt; {{ formatVolume(data.threshold) }} · 排除 {{ exclusions }}</p>
           <p v-if="data.id">{{ sides[config.side] }} · 每单风险 {{ config.risk_pct }}% · 仓位上限 {{ config.size_pct }}% · 最多 {{ config.max_positions }} 个合约 · {{ targetLabel }}</p>
         </div>
         <div class="buttons">
           <el-button v-if="book.scan_at" size="small" @click="poolOpen = true">候选合约 {{ pool.length }}</el-button>
           <template v-if="data.id">
-            <el-button size="small" @click="launcher.open(runs.length + 1, config)">复制参数</el-button>
+            <el-button size="small" @click="launcher.open(runs.length + 1, config)">复制为新盘</el-button>
             <el-button size="small" :disabled="loading" :loading="changing" @click="toggle">{{ paused ? '恢复接收信号' : '暂停新信号' }}</el-button>
           </template>
         </div>
       </header>
+      <p v-if="data.id && !portfolio">此盘继续按旧规则独立记账。复制为新盘可启用五种战法共用本金，原盘记录保留。</p>
       <p v-if="paused">已暂停接收新信号。原有挂单和持仓继续按启动时的规则处理。</p>
       <p v-else-if="!data.id">保留旧版共享记录，存量信号继续跟踪，不再新增。</p>
       <el-alert v-if="book.scan_error || delayed || stale" type="warning" :closable="false"
@@ -51,7 +60,31 @@
       <p>开始于 {{ time(book.since) }}　最近记账 {{ time(data.minute) }}　最近选币 {{ time(book.scan_at) }}
         <span v-if="book.failed.length"> · {{ book.failed.length }} 个合约数据不足，点击候选合约查看</span>
       </p>
-      <div class="accounts">
+      <div v-if="portfolio" class="capital card">
+        <div v-for="item in balances" :key="item[0]">
+          <small>{{ item[0] }}</small><b :class="item[2]">{{ item[1] }}</b>
+        </div>
+      </div>
+      <strategy349-performance :key="data.id" :kinds="kinds" :report="data" :names="arms" :zone="zone" :days="days"
+        :stale="Boolean(stale || error)" :loading="loading" @range="refresh(page, $event)" />
+      <article v-if="portfolio" class="ledger contributions">
+        <header>
+          <h3>战法贡献</h3>
+          <small>同一账户 · 已平仓 {{ portfolio.closed }} 笔 · 胜率 {{ ratio(portfolio.wins, portfolio.closed) }} · 最大回撤 {{ numberPct(portfolio.drawdown) }}</small>
+        </header>
+        <el-table :data="contributions" size="small">
+          <el-table-column label="战法" width="138" fixed><template #default="{ row }">{{ row.code }} · {{ kinds[row.code] }}</template></el-table-column>
+          <el-table-column label="入场方式" min-width="106"><template #default="{ row }">{{ entries[row.entry_mode] }}</template></el-table-column>
+          <el-table-column prop="attempts" label="信号" width="66" align="right" />
+          <el-table-column label="待入场 / 持仓" min-width="104" align="right"><template #default="{ row }">{{ row.pending }} / {{ row.positions }}</template></el-table-column>
+          <el-table-column label="已平 / 胜率" min-width="104" align="right"><template #default="{ row }">{{ row.closed }} / {{ ratio(row.wins, row.closed) }}</template></el-table-column>
+          <el-table-column label="已实现 (U)" min-width="96" align="right"><template #default="{ row }"><span :class="tone(row.realized)">{{ signed(row.realized) }}</span></template></el-table-column>
+          <el-table-column label="浮盈亏 (U)" min-width="96" align="right"><template #default="{ row }"><span :class="tone(row.floating)">{{ signed(row.floating) }}</span></template></el-table-column>
+          <el-table-column label="净贡献 (U)" min-width="105" align="right"><template #default="{ row }"><b :class="tone(row.realized + row.floating)">{{ signed(row.realized + row.floating) }}</b></template></el-table-column>
+        </el-table>
+        <small>做多已实现 {{ signed(portfolio.sides.long.realized) }} U · 做空已实现 {{ signed(portfolio.sides.short.realized) }} U · 未成交结束 {{ portfolio.unfilled }} 笔 · 成交率 {{ ratio(portfolio.closed + portfolio.positions, portfolio.closed + portfolio.positions + portfolio.unfilled) }}</small>
+      </article>
+      <div v-else class="accounts">
         <article v-for="(name, key) in arms" :key="key" class="card">
           <h3>{{ name }} <small>模拟权益 / USDT</small></h3>
           <div class="balance">{{ money(book[key].equity) }}
@@ -70,15 +103,16 @@
       </div>
       <details>
         <summary>实验规则与成本</summary>
-        <p>各模式分别以 {{ money(data.capital) }} USDT 启动，独立记账，不加杠杆。各币独立选取 A、D、E 顺势形态，固定 16 个基准合约仅判断市场方向。按 24 小时成交额从高到低分配名额，同币一次只跟踪一个信号，直到所有已选模式都结束。</p>
-        <p>5 分钟突破确认后，从系统观察到信号的下一完整分钟开始。A 组在突破位挂单。B 组先等 1 分钟线触及突破位且收回，多头收在上方、空头收在下方，再于下一分钟挂同价单。C 组在首根可执行分钟线开盘按市价入场。挂单共用 15 分钟有效期，跌出候选池仍管理原订单。</p>
+        <p v-if="portfolio">启用时长扣除暂停新信号的时间。五种战法共用 {{ money(data.capital) }} USDT 初始本金。A、D、E 按趋势和市场广度筛选，B、C 按震荡区间筛选。先按成交额从高到低分配名额，同币有挂单或持仓不叠加。同一轮优先采用形成较早的信号，时间相同时按 A 至 E 排序。待入场按仓位上限冻结额度，成交后按实际金额占用，浮盈不增加可用资金。</p>
+        <p v-else>各模式分别以 {{ money(data.capital) }} USDT 启动，独立记账，不加杠杆。各币独立选取 A、D、E 顺势形态，固定 16 个基准合约仅判断市场方向。按 24 小时成交额从高到低分配名额，同币一次只跟踪一个信号，直到所有已选模式都结束。</p>
+        <p>5 分钟突破确认后，从系统观察到信号的下一完整分钟开始。直接挂单使用突破位。二次确认先等 1 分钟线触及突破位且收回，多头收在上方、空头收在下方，再于下一分钟挂同价单。市价模式在首根可执行分钟线开盘按市价入场。挂单共用 15 分钟有效期，跌出候选池仍管理原订单。</p>
         <p>限价只触碰不算成交，开盘即吃单则拒单，同分钟触发止盈止损按止损处理。成交后持有 60 分钟，可提前减损或移至保本并延长至 120 分钟。限价入场费 0.02%，市价入场和退出各计 0.07% 手续费及滑点。浮盈已估扣平仓成本。未模拟资金费率、盘口队列或部分成交。</p>
-        <p v-if="data.id">每笔预算按各模式已结算余额计算。按止损距离及双边成本反推仓位，并受单笔上限和可用资金约束。跳空可能超出预算。入场筛选沿用原策略，止盈价按配置和实际仓位计算。</p>
+        <p v-if="data.id">每笔预算按账户已结算余额计算。按止损距离及双边成本反推仓位，并受单笔上限和可用资金约束。跳空可能超出预算。入场筛选沿用原策略，止盈价按配置和实际仓位计算。</p>
         <p>成交率按已成交笔数除以已有入场结果的信号数，含拒单与撤单。胜率按已平仓净盈利笔数计算。回撤按已记账的分钟权益计算。掉线期间只补已有订单的行情。</p>
       </details>
       <article class="ledger">
         <header>
-          <h3>信号对照</h3>
+          <h3>{{ portfolio ? '交易记录' : '信号对照' }}</h3>
           <el-radio-group v-model="scope" size="small">
             <el-radio-button value="open">进行中 {{ data.orders.length }}</el-radio-button>
             <el-radio-button value="done">已结束 {{ data.total }}</el-radio-button>
@@ -95,8 +129,9 @@
             </template>
           </el-table-column>
           <el-table-column label="合约 / 形态" min-width="160">
-            <template #default="{ row }"><b>{{ row.signal.symbol }}</b> · {{ row.signal.kind }} {{ row.signal.side === 'long' ? '多' : '空' }}</template>
+            <template #default="{ row }"><b>{{ row.signal.symbol }}</b> · {{ row.signal.kind }} {{ portfolio ? kinds[row.signal.kind] : '' }} {{ row.signal.side === 'long' ? '多' : '空' }}</template>
           </el-table-column>
+          <el-table-column v-if="portfolio" label="入场方式" width="124"><template #default="{ row }">{{ entries[row.plans.portfolio.entry_mode] }}</template></el-table-column>
           <el-table-column label="确认时间" min-width="158"><template #default="{ row }">{{ time(row.signal.confirmed_at) }}</template></el-table-column>
           <el-table-column label="当时成交额" width="126"><template #default="{ row }">{{ volume(row.volume) }}</template></el-table-column>
           <el-table-column label="突破位" width="114"><template #default="{ row }">{{ price(row.signal.trigger) }}</template></el-table-column>
@@ -122,7 +157,8 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
-import { defaultVolume, formatVolume } from '@/utils/strategy349Pool.mjs'
+import { formatVolume } from '@/utils/strategy349Pool.mjs'
+import Strategy349Performance from './Strategy349Performance.vue'
 import Strategy349Launch from './Strategy349Launch.vue'
 import { strategy349 } from '@/api'
 import { formatDateTime } from '@/utils/datetime'
@@ -132,10 +168,12 @@ const launcher = ref(null)
 const runs = shallowRef([])
 const selected = ref(null)
 const changing = ref(false)
-const names = { direct: 'A · 直接挂单', retest: 'B · 1 分钟二次确认', market: 'C · 市价入场' }
+const entries = { auto: '按战法自动入场', direct: '直接挂单', retest: '1 分钟二次确认', market: '市价入场' }
+const names = { portfolio: '账户合计', direct: 'A · 直接挂单', retest: 'B · 1 分钟二次确认', market: 'C · 市价入场' }
+const kinds = { A: '均线回踩', B: '背离反转', C: '二次回踩', D: '缩量回撤', E: '突破回测' }
 const sides = { both: '多空双向', long: '只做多', short: '只做空' }
 const goals = { strategy: '沿用 349 目标', rr: '净盈亏比', usdt: '固定净利润', pct: '仓位净收益率' }
-const stateNames = { running: '已启动', paused: '已暂停', legacy: '只读' }
+const stateNames = { running: '运行中', paused: '已暂停', legacy: '只读' }
 const data = shallowRef(null)
 const config = computed(() => data.value?.config)
 const exclusions = computed(() => config.value?.excluded_symbols?.map(s => s.replace(/USDT$/, '')).join('、') || '无')
@@ -146,10 +184,21 @@ const targetLabel = computed(() => {
   return mode === 'strategy' ? goals[mode] : goals[mode] + ' ' + target + unit[mode]
 })
 const book = computed(() => data.value?.book)
+const portfolio = computed(() => book.value?.portfolio)
+const contributions = computed(() => Object.keys(kinds).map(code => ({ code, ...portfolio.value.strategies[code] })))
+const balances = computed(() => {
+  const account = portfolio.value
+  return [
+    ['账户权益 (U)', money(account.equity)], ['可用资金 (U)', money(account.available)],
+    ['挂单及持仓占用 (U)', money(account.reserved)], ['已实现净收益 (U)', signed(account.realized), tone(account.realized)],
+    ['浮动净收益 (U)', signed(account.floating), tone(account.floating)], ['待入场 / 持仓', account.pending + ' / ' + account.positions]
+  ]
+})
 const pool = computed(() => Object.entries(book.value?.pool || {}).map(([symbol, amount]) => ({ symbol, amount })).sort((a, b) => b.amount - a.amount))
 const poolOpen = ref(false)
 const scope = ref('open')
 const page = ref(1)
+const days = ref(1)
 const loading = ref(false)
 const error = ref('')
 const now = ref(Date.now())
@@ -166,6 +215,13 @@ const arms = computed(() => Object.fromEntries(config.value.modes.map(key => [ke
 const statuses = { invalid_target: '目标无效', waiting: '等二次确认', pending: '待成交', tracking: '持仓中', rejected: '拒单', cancelled: '撤销', filtered: '空间不足', unfilled: '过期', target: '止盈', stop: '止损', timeout: '到期', early: '减损', trailing: '保本退出' }
 const time = t => t ? formatDateTime(t, props.zone) : '—'
 const money = n => n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const numberPct = n => n == null ? '—' : n.toFixed(2) + '%'
+function duration(run) {
+  const minutes = Math.floor((run.running_ms || 0) / 60000)
+  if (!minutes) return '不足 1 分钟'
+  return (minutes >= 1440 ? Math.floor(minutes / 1440) + ' 天 ' : '') +
+    (minutes >= 60 ? Math.floor(minutes % 1440 / 60) + ' 小时 ' : '') + minutes % 60 + ' 分钟'
+}
 const volume = formatVolume
 const price = n => n == null ? '—' : Number(n.toPrecision(9))
 const signed = n => n == null ? '—' : (n > 0 ? '+' : '') + money(n)
@@ -184,7 +240,7 @@ function metrics(a) {
   ]
 }
 let version = 0
-async function refresh(target = page.value) {
+async function refresh(target = page.value, range = days.value) {
   const request = ++version
   loading.value = true
   try {
@@ -195,9 +251,10 @@ async function refresh(target = page.value) {
       selected.value = list[0]?.id ?? null
       target = 1
     }
-    const result = selected.value == null ? null : await strategy349.paper(target, selected.value)
+    const result = selected.value == null ? null : await strategy349.paper(target, selected.value, range)
     if (request !== version) return
     data.value = result
+    days.value = range
     page.value = target
     error.value = ''
   } catch {
@@ -256,6 +313,9 @@ small, p { color: #647990; font-size: 13px; font-weight: 400; line-height: 1.8; 
 h3 small { float: right; }
 .accounts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 365px), 1fr)); gap: 14px; }
 .card, .ledger, details { background: white; border: 1px solid #dce5ef; border-radius: 10px; padding: 18px; }
+.capital { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 12px; }
+.capital b { display: block; font-size: 17px; font-variant-numeric: tabular-nums; }
+.contributions { overflow: hidden; }
 .balance { margin: 12px 0; font-weight: 650; font-size: 26px; }
 .balance span { font-size: 15px; }
 .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; border-top: 1px solid #edf1f6; padding-top: 12px; }

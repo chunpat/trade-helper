@@ -1,6 +1,6 @@
 """仅保存公开行情推演的 349 实验，不关联任何用户交易账户。"""
 
-from sqlalchemy import JSON, BigInteger, Column, Integer, String, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Integer, String, UniqueConstraint
 
 from app.models.base import Base
 
@@ -44,3 +44,13 @@ class Paper349Trade(Base):
     confirmed_at = Column(BigInteger, nullable=False)
     status = Column(String(20), nullable=False, index=True)
     detail = Column(JSON, nullable=False)
+
+
+class Paper349Point(Base):
+    """按模拟盘保存收益变化，同一分钟只允许记账一次。"""
+
+    __tablename__ = "strategy349_paper_points"
+    run_id = Column(Integer, primary_key=True, autoincrement=False)
+    minute = Column(BigInteger, primary_key=True, autoincrement=False)
+    amounts = Column(JSON, nullable=False)
+    boundary = Column(Boolean, nullable=False, default=False)

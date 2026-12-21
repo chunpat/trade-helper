@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 import app.services.strategy349_paper_runner as worker
 from app.api.v1.strategy349 import router
 from app.core.deps import get_current_user
-from app.models.strategy349_paper import Paper349Order, Paper349State, Paper349Run, Paper349Trade
+from app.models.strategy349_paper import Paper349Order, Paper349Point, Paper349Run, Paper349State, Paper349Trade
 from app.schemas.strategy349_paper import Paper349Config
 from app.services.strategy349 import Signal
 from app.services.strategy349_market import Candle, STEP, SourceConfigError
@@ -120,6 +120,7 @@ def database(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "SessionLocal", sessionmaker(bind=db))
     Paper349Run.__table__.create(db)
     Paper349Trade.__table__.create(db)
+    Paper349Point.__table__.create(db)
     monkeypatch.setattr(worker, "now_ms", lambda: T - 1)
     yield db
     db.dispose()
@@ -127,7 +128,7 @@ def database(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_restart_duplicate_tick_pool_outage_and_settlement(database, monkeypatch):
-    run_id = worker.create_run(1, Paper349Config(name="测试"))["id"]
+    run_id = worker.create_run(1, Paper349Config(name="测试", modes=["direct", "retest"]))["id"]
     monkeypatch.setattr(worker, "now_ms", lambda: T + 10000)
     series = list(bars([RETEST, WAIT, WAIT, TARGET]))
 
@@ -193,7 +194,7 @@ async def test_new_contract_in_both_scans_and_rollover(monkeypatch):
     monkeypatch.setattr(worker.binance_pool, "all_at", pool)
     monkeypatch.setattr(worker.binance_candles, "load", load)
     monkeypatch.setattr(worker.binance_candles, "context", frames)
-    monkeypatch.setattr(worker, "fresh_signal", observe)
+    monkeypatch.setattr(worker, "fresh_signals", observe)
     api = service.Strategy349Service()
     for symbol in (first, second):
         response = await api.scan()
@@ -294,7 +295,7 @@ async def test_multiple_runs_share_data_pause_keeps_existing_orders(database, mo
 
 
 def test_custom_target_hit_before_limit_cancels_both_modes():
-    cfg = Paper349Config(name="小目标", target_mode="usdt", target=2)
+    cfg = Paper349Config(name="小目标", target_mode="usdt", target=2, modes=["direct", "retest"])
     book = new_book(T, cfg.model_dump())
     book["pool"] = {"NEWUSDT": AMOUNT}
     (item,) = accept(book, [], [signal()], T + 2000)
@@ -423,7 +424,7 @@ async def test_custom_pools_share_scan_but_filter_separately(database, monkeypat
     monkeypatch.setattr(worker.binance_pool, "all_at", pool)
     monkeypatch.setattr(worker.binance_candles, "load", load)
     monkeypatch.setattr(worker.binance_candles, "context", frames)
-    monkeypatch.setattr(worker, "fresh_signal", lambda symbol, *args: replace(signal(), symbol=symbol))
+    monkeypatch.setattr(worker, "fresh_signals", lambda symbol, *args: [replace(signal(), symbol=symbol)])
     monkeypatch.setattr(worker, "now_ms", lambda: T + 1000)
     await worker.Paper349Runner().tick(T)
     assert sorted(loaded) == sorted(["BTCUSDT", "BOUNDUSDT", "FAILUSDT", "LOWUSDT"])
@@ -473,3 +474,160 @@ async def test_raw_volume_cache_not_constrained_by_first_request(monkeypatch):
     assert list(await pool.all_at(T)) == ["HIGHUSDT", "EQUALUSDT", "LOWUSDT"]
     assert len(calls) == 2
     assert source.select_contracts(await pool.all_at(T), {}) == {"HIGHUSDT": AMOUNT}
+
+
+def test_curve_records_net_profit_atomic_gaps_and_run_isolation(database):
+    run_id = worker.create_run(1, Paper349Config(name="收益", modes=["market"]))["id"]
+    other = worker.create_run(2, Paper349Config(name="另一个盘", modes=["market"]))["id"]
+
+    def report(days=1):
+        return worker.paper_report(1, user_id=1, run_id=run_id, days=days)
+
+    def tick(n, realized, floating, delayed=False):
+        data = report()
+        book = data["book"]
+        book["market"].update(realized=realized, floating=floating)
+        book["delayed"] = ["ETHUSDT"] if delayed else []
+        worker.commit_tick(run_id, data["minute"], T + n * MINUTE, book, {}, [])
+
+    assert report()["performance"]["points"] == [(T - 1, {"market": [0, 0]})]
+    tick(0, 0, 0)
+    tick(1, 0, 4)
+    tick(1, 10, 10)
+    tick(2, 3, 0)
+    tick(3, 3, 0, delayed=True)
+    tick(4, 3, -2)
+    tick(7, 3, 0)
+    values = dict(report()["performance"]["points"])
+    assert values[T + MINUTE]["market"] == [0, 4]
+    assert values[T + MINUTE * 2]["market"] == [3, 3]
+    assert values[T + MINUTE * 3]["market"] == [3, None]
+    assert values[T + MINUTE * 4]["market"] == [3, 1]
+    assert values[T + MINUTE * 5]["market"] == [None, None]
+    assert values[T + MINUTE * 7]["market"] == [3, 3]
+    assert worker.paper_report(1, user_id=2, run_id=run_id) is None
+    assert worker.paper_report(1, user_id=2, run_id=other)["performance"]["points"] == [(T - 1, {"market": [0, 0]})]
+    tick(1447, 5, 1)
+    assert report()["performance"]["points"][0] == (T + MINUTE * 7, {"market": [3, 3]})
+    full = report(0)["performance"]
+    assert full["step"] == 2 * MINUTE
+    assert dict(full["points"])[T + MINUTE * 3]["market"] == [3, None]
+    assert full["points"][-1] == (T + MINUTE * 1447, {"market": [5, 6]})
+
+
+def test_upgrade_curve_uses_all_exits_including_open_siblings(database):
+    run_id = worker.create_run(1, Paper349Config(name="旧盘", modes=["direct", "retest"]))["id"]
+    with worker.SessionLocal() as db:
+        state = db.get(Paper349Run, run_id)
+        book = new_book(T, state.config)
+        book["direct"].update(closed=3, realized=6)
+        book["retest"].update(floating=-1)
+        state.snapshot, state.minute = book, T + STEP
+        for i, pnl in enumerate([2, -3, 7]):
+            detail = dict(
+                direct=dict(status="target", fill=T, released_at=T + (i + 1) * MINUTE, pnl=pnl),
+                retest=dict(status="tracking" if i == 2 else "unfilled", fill=None, released_at=T + MINUTE),
+            )
+            db.add(Paper349Trade(run_id=run_id, symbol=str(i), confirmed_at=T,
+                                 status="open" if i == 2 else "done", detail=detail))
+        db.commit()
+    result = worker.paper_report(2, size=1, user_id=1, run_id=run_id)
+    assert len(result["history"]) == 1
+    points = result["performance"]["points"]
+    assert [v["direct"] for _, v in points] == [[0, None], [2, None], [-1, None], [6, None], [6, 6]]
+    assert points[-1][1]["retest"] == [0, -1]
+    worker.commit_tick(run_id, T + STEP, T + STEP + MINUTE, result["book"], {}, [])
+    saved = worker.paper_report(1, user_id=1, run_id=run_id)["performance"]
+    assert saved["points"][:-1] == points
+    assert saved["since"] == T + STEP
+
+
+def test_all_strategies_reserve_one_balance_and_one_slot_per_symbol():
+    cfg = Paper349Config(name="五战法", capital=1000, size_pct=40, max_positions=5)
+    assert cfg.modes == ["portfolio"]
+    book = new_book(T, cfg.model_dump())
+    signals = [replace(signal(), symbol=f"{kind}USDT", kind=kind) for kind in "ABCDE"]
+    book["pool"] = {s.symbol: AMOUNT for s in signals}
+    account = book["portfolio"]
+    assert list(account["strategies"]) == list("ABCDE")
+    rows = accept(book, [], [signals[0], replace(signals[0], kind="B"), *signals[1:]], T)
+    assert [r["plans"]["portfolio"]["cap"] for r in rows] == [400, 400, 200]
+    assert account["available"] == 0 and account["reserved"] == cfg.capital
+    assert account["pending"] == 3 and book["skipped"] == 3
+    assert not accept(book, rows, [signals[-1]], T)
+    assert "direct" not in book and "retest" not in book
+    assert set(rows[0]["plans"]) == {"portfolio"}
+    with pytest.raises(ValueError):
+        Paper349Config(name="混用", modes=["portfolio", "direct"])
+
+
+def test_portfolio_entries_share_results_and_contributions():
+    cfg = Paper349Config(name="五战法", max_positions=5)
+    book = new_book(T, cfg.model_dump())
+    signals = [replace(signal(), symbol=f"{kind}USDT", kind=kind) for kind in "ABCDE"]
+    book["pool"] = {s.symbol: AMOUNT for s in signals}
+    account = book["portfolio"]
+    tickets = accept(book, [], signals, T)
+    assert [o["plans"]["portfolio"]["entry_mode"] for o in tickets] == [
+        "direct", "retest", "retest", "direct", "market"
+    ]
+    assert tickets[1]["portfolio"]["status"] == "waiting"
+    first = [advance(item, list(bars([RETEST]))) for item in tickets]
+    worker.account_tick(book, list(zip(tickets, first)), first)
+    assert account["positions"] == 3 and account["pending"] == 2
+    assert account["reserved"] < 5000
+    assert account["equity"] == pytest.approx(cfg.capital + sum(v["floating"] for v in account["strategies"].values()))
+    finished = [advance(item, list(bars([RETEST, RETEST, TARGET]))[1:]) for item in first]
+    worker.account_tick(book, list(zip(first, finished)), finished)
+    assert account["closed"] == 5
+    assert all(v["closed"] == 1 and not v["positions"] for v in account["strategies"].values())
+    assert account["equity"] == pytest.approx(cfg.capital + sum(v["realized"] for v in account["strategies"].values()))
+    assert account["available"] == account["equity"] and account["reserved"] == 0
+
+
+def test_collision_scoped_to_portfolio_and_legacy():
+    scan = dict(pool={"NEWUSDT": AMOUNT})
+    candidates = [signal(), replace(signal(), kind="B"), replace(signal(-1), kind="C")]
+    for cfg, kind in [
+        (Paper349Config(name="默认"), "B"),
+        (Paper349Config(name="只空", side="short"), "C"),
+        (Paper349Config(name="旧盘", modes=["direct"]), "D"),
+    ]:
+        book = new_book(T, cfg.model_dump())
+        assert [s.kind for s in worker.apply_scan(book, scan, candidates)] == [kind]
+
+
+def test_multiple_portfolios_pause_clock_and_curve_isolation(database, monkeypatch):
+    a = worker.create_run(3, Paper349Config(name="早盘"))["id"]
+    monkeypatch.setattr(worker, "now_ms", lambda: T + MINUTE)
+    b = worker.create_run(3, Paper349Config(name="晚盘", capital=3000, entry_mode="market"))["id"]
+    old = worker.paper_report(1, user_id=3, run_id=a)["book"]
+    old["pool"] = {"NEWUSDT": AMOUNT}
+    worker.control_run(3, a, "paused")
+    monkeypatch.setattr(worker, "now_ms", lambda: T + 3 * MINUTE)
+    assert worker.list_runs(3)[1]["running_ms"] == MINUTE + 1
+    worker.control_run(3, a, "running")
+    worker.commit_tick(a, 0, T + 2 * MINUTE, old, {}, [signal()])
+    monkeypatch.setattr(worker, "now_ms", lambda: T + 4 * MINUTE)
+    runs = worker.list_runs(3)
+    assert [r["running_ms"] for r in runs] == [3 * MINUTE, 2 * MINUTE + 1]
+    assert [r["equity"] for r in runs] == [{"portfolio": 3000}, {"portfolio": 10000}]
+    assert not worker.paper_report(1, user_id=3, run_id=a)["orders"]
+    late = worker.paper_report(1, user_id=3, run_id=b)
+    assert late["performance"]["points"] == [(T + MINUTE, {"portfolio": [0, 0]})]
+    assert all(s["entry_mode"] == "market" for s in late["book"]["portfolio"]["strategies"].values())
+
+
+@pytest.mark.parametrize("kind", ["B", "C"])
+def test_range_signals_can_confirm_without_a_trending_market(monkeypatch, kind):
+    from app.services import strategy349_paper as paper
+
+    series = [Candle(T - i * STEP, 100, 101, 99, 100, 10) for i in range(60, 1, -1)]
+    series.append(Candle(T - STEP, 100, 100.5, 99.5, 100.25, 10))
+    candidate = replace(signal(), kind=kind, status="waiting", confirmed_at=None)
+    monkeypatch.setattr(paper, "setup_groups", lambda *a, **kw: {"ABC": [(len(series) - 2, candidate)]})
+    monkeypatch.setattr(paper.EntryContext, "adx_at", lambda *a: 15)
+    confirmed = paper.fresh_signals("NEWUSDT", series, None, None)
+    assert [(s.kind, s.confirmed_at) for s in confirmed] == [(kind, T)]
+    monkeypatch.setattr(paper.EntryContext, "adx_at", lambda *a: 30)
+    assert not paper.fresh_signals("NEWUSDT", series, None, None)
