@@ -1,6 +1,7 @@
 """349 独立模拟盘及多模式前向实验。只消费已收盘的公开行情，无任何交易所账户依赖。"""
 
 from dataclasses import asdict
+from math import isfinite
 from typing import List
 
 from app.services.strategy349 import (
@@ -9,16 +10,15 @@ from app.services.strategy349 import (
     HoldingPeriod,
     Signal,
     blocked,
-    confirmed_open,
     manage_position,
     net_return,
     setup_groups,
 )
-from app.services.strategy349_breadth import market_variants
-from app.services.strategy349_entry import EntryContext, cycle_variants
+from app.services.strategy349_entry import EntryContext
 from app.services.strategy349_limit import MAKER_FEE, LimitOrder, match_order
-from app.services.strategy349_market import STEP, Candle
+from app.services.strategy349_market import Candle
 from app.services.strategy349_minutes import MINUTE, scaled
+from app.services.strategy349_screening import account_decision, price_filter, screen
 
 CAPITAL = 10_000
 SIZE = 1_000
@@ -30,21 +30,10 @@ ACTIVE = ("waiting", "pending", "tracking")
 ENTRY_BY_KIND = {"A": "direct", "B": "retest", "C": "retest", "D": "direct", "E": "market"}
 
 
-def fresh_signals(symbol: str, bars: List[Candle], trend, market) -> List[Signal]:
-    """只接收当根刚确认的机会。顺势用市场广度过滤，反转用震荡区间过滤。"""
-    end = bars[-1].time + STEP
+def fresh_signals(symbol: str, bars: List[Candle], trend, market, rows=None) -> List[Signal]:
+    """只接收当根刚确认的机会，同时写出本轮各形态的判定。"""
     groups = setup_groups(symbol, bars, trend, ORIGINAL.window(), start=len(bars) - 1 - ORIGINAL.wait_bars)
-    context = EntryContext(bars)
-    eligible = [(i, s) for entries in groups.values() for i, s in entries if s.formed_at < end]
-    combined = cycle_variants(context, trend, ORIGINAL, eligible)["combined"]
-    candidates = market_variants(bars, combined, market).get("selective", [])
-    candidates.extend((i, s) for i, s in combined if s.kind in ("B", "C"))
-    confirmed = []
-    for i, signal in candidates:
-        confirmed_open(signal, bars[i + 1 :], "space", ORIGINAL)
-        if signal.status == "confirmed" and signal.confirmed_at == end:
-            confirmed.append(signal)
-    return confirmed
+    return screen(EntryContext(bars), trend, market, groups, rows if rows is not None else [])
 
 
 def ticket(signal: Signal, volume: float, observed: int, plans=None) -> dict:
@@ -66,13 +55,20 @@ def ticket(signal: Signal, volume: float, observed: int, plans=None) -> dict:
     )
 
 
+def stop_loss_ratio(signal, entry, cost):
+    direction = 1 if signal.side == "long" else -1
+    return -net_return(direction, entry, signal.stop, cost) / 100
+
+
 def order_terms(order, plan, entry, cost):
     """按开平仓成本计算计划止损金额，按实际仓位反求指定净收益的止盈价。"""
     d = 1 if order.side == "long" else -1
-    risk = -net_return(d, entry, order.stop, cost) / 100
-    if risk <= 0:
+    risk = stop_loss_ratio(order, entry, cost)
+    if risk <= 0 or plan["cap"] <= 0:
         return None
     size = min(plan["cap"], plan["budget"] / risk) if "budget" in plan else plan["cap"]
+    if size <= 0:
+        return None
     mode = plan.get("target_mode", "strategy")
     if mode != "strategy":
         value = plan["target"]
@@ -120,8 +116,9 @@ def simulate(signal: dict, bars: List[Candle], arm: str, plan: dict) -> dict:
         return dict(status="pending", posted=posted)
     price = bars[delay].open
     # 入场空间过滤与原信号保持一致，自定义止盈只改变实际退出。
-    if d * (price - order.trigger) > 0 and blocked(Signal(**signal), "space", price, "open"):
-        return dict(status="filtered", posted=posted, released_at=posted)
+    check = Signal(**signal)
+    if d * (price - order.trigger) > 0 and blocked(check, "space", price, "open"):
+        return dict(status="filtered", posted=posted, released_at=posted, reason=price_filter(check))
     period = HoldingPeriod(CLOCK.wait_bars - delay, CLOCK.hold_bars)
     if market:
         order.entry, order.fill_bar = price, posted
@@ -268,6 +265,26 @@ def account_tick(book, changes, current):
             update_portfolio(book, current)
 
 
+def entry_plan(config, signal, balance, free, mode):
+    size_pct = config.get("size_pct", 10)
+    cap = free if size_pct is None else min(free, balance * (size_pct / 100))
+    plan = dict(cap=cap, target_mode=config.get("target_mode", "strategy"), target=config.get("target", 2))
+    if config.get("risk_pct") is None:
+        return plan
+    budget = balance * (config["risk_pct"] / 100)
+    if isfinite(budget):
+        plan["budget"] = budget
+    if size_pct is None:
+        # 只冻结预计需要的资金，避免第一张小额挂单占用全盘。
+        # 市价单按确认价暂估，实际开盘再按风险预算重算，不能超过预留。
+        market = mode == "market"
+        entry = (signal.confirmation_price or signal.trigger) if market else signal.trigger
+        risk = stop_loss_ratio(signal, entry, TAKER_COST if market else MAKER_FEE)
+        if risk > 0:
+            plan["cap"] = min(cap, budget / risk)
+    return plan
+
+
 def accept(book, current, signals, observed):
     """新盘只预留一次资金，所有战法共享持仓上限，旧对照盘沿用分组账本。"""
     config = book["config"]
@@ -284,31 +301,29 @@ def accept(book, current, signals, observed):
             continue
         if config.get("side", "both") not in ("both", signal.side):
             continue
-        if (
-            signal.symbol in occupied
-            or len(occupied) >= config.get("max_positions", 10)
-            or min(free.values()) < 0.01
-        ):
+        limit = config.get("max_positions", 10)
+        reason = None
+        if signal.symbol in occupied:
+            reason = "同币已有待确认订单、挂单或持仓"
+        elif len(occupied) >= limit:
+            reason = f"已有 {len(occupied)} 个合约在跟踪，达到上限 {limit}"
+        elif min(free.values()) < 0.01:
+            reason = f"可用资金 {min(free.values()):.4f} USDT，低于 0.01 USDT"
+        if reason:
+            account_decision(book, signal.symbol, "filtered", reason)
             book["skipped"] += 1
             continue
         plans = {}
         for arm in modes:
-            balance = balances[arm]
-            cap = min(free[arm], balance * config.get("size_pct", 10) / 100)
-            plans[arm] = dict(cap=cap)
+            mode = book[arm]["strategies"][signal.kind]["entry_mode"] if arm == "portfolio" else arm
+            plans[arm] = entry_plan(config, signal, balances[arm], free[arm], mode)
             if arm == "portfolio":
-                stats = book[arm]["strategies"][signal.kind]
-                plans[arm]["entry_mode"] = stats["entry_mode"]
-                stats["attempts"] += 1
-            if "risk_pct" in config:
-                plans[arm].update(
-                    budget=balance * config["risk_pct"] / 100,
-                    target_mode=config["target_mode"],
-                    target=config["target"],
-                )
-            free[arm] -= cap
+                plans[arm]["entry_mode"] = mode
+                book[arm]["strategies"][signal.kind]["attempts"] += 1
+            free[arm] -= plans[arm]["cap"]
             book[arm]["pending"] += 1
         added.append(ticket(signal, book["pool"][signal.symbol], observed, plans))
+        account_decision(book, signal.symbol, "accepted", "本轮已生成模拟委托，成交状态见交易记录")
         occupied.add(signal.symbol)
         book["attempts"] += 1
     if "portfolio" in modes:

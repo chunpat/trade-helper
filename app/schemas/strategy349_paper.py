@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from typing import List, Literal
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -14,8 +14,9 @@ class Paper349Config(BaseModel):
 
     name: str = Field(min_length=1, max_length=48)
     capital: float = Field(default=10000, ge=10, le=1e9)
-    risk_pct: float = Field(default=0.1, ge=0.01, le=5)
-    size_pct: float = Field(default=10, ge=0.1, le=100)
+    risk_pct: float = Field(default=0.1, gt=0)
+    # 兼容旧客户端显式传入的比例，新盘只受可用余额约束。
+    size_pct: Optional[float] = Field(default=None, gt=0)
     max_positions: int = Field(default=3, ge=1, le=50)
     target_mode: Literal["strategy", "rr", "usdt", "pct"] = "strategy"
     target: float = Field(default=2, gt=0, le=1e9)

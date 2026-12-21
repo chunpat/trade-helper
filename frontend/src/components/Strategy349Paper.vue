@@ -42,7 +42,7 @@
         <div>
           <h3>{{ config.name }} <el-tag size="small" :type="portfolio ? 'success' : 'info'">{{ portfolio ? '五种战法全开' : '旧版独立对照' }}</el-tag></h3>
           <p class="pool-rule"><template v-if="portfolio">{{ entries[config.entry_mode] }} · </template>24 小时成交额 &gt; {{ formatVolume(data.threshold) }} · 排除 {{ exclusions }}</p>
-          <p v-if="data.id">{{ sides[config.side] }} · 每单风险 {{ config.risk_pct }}% · 仓位上限 {{ config.size_pct }}% · 最多 {{ config.max_positions }} 个合约 · {{ targetLabel }}</p>
+          <p v-if="data.id">{{ sides[config.side] }} · 每单风险 {{ config.risk_pct }}% · 单笔仓位 {{ config.size_pct == null ? '按可用余额' : '≤ ' + config.size_pct + '%' }} · 最多 {{ config.max_positions }} 个合约 · {{ targetLabel }}</p>
         </div>
         <div class="buttons">
           <el-button v-if="book.scan_at" size="small" @click="poolOpen = true">候选合约 {{ pool.length }}</el-button>
@@ -65,6 +65,8 @@
           <small>{{ item[0] }}</small><b :class="item[2]">{{ item[1] }}</b>
         </div>
       </div>
+      <strategy349-screening v-if="data.id" :key="data.id" :book="book" :kinds="kinds" :zone="zone"
+        :paused="paused" :stale="Boolean(stale || error)" @pool="poolOpen = true" />
       <strategy349-performance :key="data.id" :kinds="kinds" :report="data" :names="arms" :zone="zone" :days="days"
         :stale="Boolean(stale || error)" :loading="loading" @range="refresh(page, $event)" />
       <article v-if="portfolio" class="ledger contributions">
@@ -103,11 +105,11 @@
       </div>
       <details>
         <summary>实验规则与成本</summary>
-        <p v-if="portfolio">启用时长扣除暂停新信号的时间。五种战法共用 {{ money(data.capital) }} USDT 初始本金。A、D、E 按趋势和市场广度筛选，B、C 按震荡区间筛选。先按成交额从高到低分配名额，同币有挂单或持仓不叠加。同一轮优先采用形成较早的信号，时间相同时按 A 至 E 排序。待入场按仓位上限冻结额度，成交后按实际金额占用，浮盈不增加可用资金。</p>
+        <p v-if="portfolio">启用时长扣除暂停新信号的时间。五种战法共用 {{ money(data.capital) }} USDT 初始本金。A、D、E 按趋势和市场广度筛选，B、C 按震荡区间筛选。先按成交额从高到低分配名额，同币有挂单或持仓不叠加。同一轮优先采用形成较早的信号，时间相同时按 A 至 E 排序。下单时预留资金，成交后按实际金额占用，浮盈不增加可用资金。</p>
         <p v-else>各模式分别以 {{ money(data.capital) }} USDT 启动，独立记账，不加杠杆。各币独立选取 A、D、E 顺势形态，固定 16 个基准合约仅判断市场方向。按 24 小时成交额从高到低分配名额，同币一次只跟踪一个信号，直到所有已选模式都结束。</p>
         <p>5 分钟突破确认后，从系统观察到信号的下一完整分钟开始。直接挂单使用突破位。二次确认先等 1 分钟线触及突破位且收回，多头收在上方、空头收在下方，再于下一分钟挂同价单。市价模式在首根可执行分钟线开盘按市价入场。挂单共用 15 分钟有效期，跌出候选池仍管理原订单。</p>
         <p>限价只触碰不算成交，开盘即吃单则拒单，同分钟触发止盈止损按止损处理。成交后持有 60 分钟，可提前减损或移至保本并延长至 120 分钟。限价入场费 0.02%，市价入场和退出各计 0.07% 手续费及滑点。浮盈已估扣平仓成本。未模拟资金费率、盘口队列或部分成交。</p>
-        <p v-if="data.id">每笔预算按账户已结算余额计算。按止损距离及双边成本反推仓位，并受单笔上限和可用资金约束。跳空可能超出预算。入场筛选沿用原策略，止盈价按配置和实际仓位计算。</p>
+        <p v-if="data.id">按已结算余额、止损距离及双边成本反推仓位。新盘最多使用可用余额，市价单先按确认价预留，开盘后只下调。跳空可能超出预算。入场筛选沿用原策略，止盈价按配置和实际仓位计算。</p>
         <p>成交率按已成交笔数除以已有入场结果的信号数，含拒单与撤单。胜率按已平仓净盈利笔数计算。回撤按已记账的分钟权益计算。掉线期间只补已有订单的行情。</p>
       </details>
       <article class="ledger">
@@ -124,7 +126,7 @@
               <div class="detail">
                 <p>{{ row.signal.reason }} · 形成 {{ time(row.signal.formed_at) }} · 观察 {{ time(row.observed) }}</p>
                 <p>生效 {{ time(row.start) }} · 挂单截止 {{ time(row.expires) }} · 初始止损 {{ price(row.signal.stop) }} · 原策略目标 {{ price(row.signal.target) }} · 最新处理价 {{ price(row.mark) }}</p>
-                <p v-for="(name, key) in arms" :key="key">{{ name }} · {{ statuses[row[key].status] }} · 计划仓位 {{ signed(row[key].size) }} U · 计划风险 {{ signed(row[key].risk) }} U · 止盈价 {{ price(row[key].target ?? row.signal.target) }} · 净目标 {{ signed(row[key].goal) }} U · 委托 {{ time(row[key].posted) }} · 成交 {{ time(row[key].fill) }} · 入场 {{ price(row[key].entry) }} · 当前止损 {{ price(row[key].stop) }} · 结束 {{ time(row[key].released_at) }} · 退出 {{ price(row[key].exit_price) }} · 持有 {{ row[key].held || 0 }} 分钟</p>
+                <p v-for="(name, key) in arms" :key="key">{{ name }} · {{ statuses[row[key].status] }} {{ row[key].reason || '' }} · 计划仓位 {{ signed(row[key].size) }} U · 计划风险 {{ signed(row[key].risk) }} U · 止盈价 {{ price(row[key].target ?? row.signal.target) }} · 净目标 {{ signed(row[key].goal) }} U · 委托 {{ time(row[key].posted) }} · 成交 {{ time(row[key].fill) }} · 入场 {{ price(row[key].entry) }} · 当前止损 {{ price(row[key].stop) }} · 结束 {{ time(row[key].released_at) }} · 退出 {{ price(row[key].exit_price) }} · 持有 {{ row[key].held || 0 }} 分钟</p>
               </div>
             </template>
           </el-table-column>
@@ -158,6 +160,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { formatVolume } from '@/utils/strategy349Pool.mjs'
+import Strategy349Screening from './Strategy349Screening.vue'
 import Strategy349Performance from './Strategy349Performance.vue'
 import Strategy349Launch from './Strategy349Launch.vue'
 import { strategy349 } from '@/api'

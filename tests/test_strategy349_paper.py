@@ -631,3 +631,104 @@ def test_range_signals_can_confirm_without_a_trending_market(monkeypatch, kind):
     assert [(s.kind, s.confirmed_at) for s in confirmed] == [(kind, T)]
     monkeypatch.setattr(paper.EntryContext, "adx_at", lambda *a: 30)
     assert not paper.fresh_signals("NEWUSDT", series, None, None)
+
+
+def test_uncapped_risk_reserves_only_expected_cash_and_keeps_old_limits():
+    cfg = Paper349Config(name="默认", capital=10000, entry_mode="direct")
+    assert cfg.risk_pct == 0.1 and cfg.size_pct is None
+    a, b = signal(), replace(signal(), symbol="BUSDT")
+    book = new_book(T, cfg.model_dump())
+    book["pool"] = {s.symbol: AMOUNT for s in [a, b]}
+    first, second = accept(book, [], [a, b], T)
+    row = advance(first, list(bars([RETEST])))["portfolio"]
+    assert row["risk"] == pytest.approx(10)
+    assert first["plans"]["portfolio"]["cap"] == pytest.approx(row["size"])
+    assert second["plans"]["portfolio"]["cap"] == pytest.approx(row["size"])
+    assert book["portfolio"]["reserved"] == pytest.approx(2 * row["size"])
+    assert book["portfolio"]["available"] == pytest.approx(10000 - 2 * row["size"])
+
+    for size_pct, expected in [(None, 10000), (10, 1000)]:
+        cfg = Paper349Config(name="大预算", risk_pct=12.5, size_pct=size_pct, entry_mode="direct")
+        book = new_book(T, cfg.model_dump())
+        book["pool"] = {"NEWUSDT": AMOUNT}
+        item, = accept(book, [], [a], T)
+        assert item["plans"]["portfolio"]["budget"] == 1250
+        assert advance(item, list(bars([RETEST])))["portfolio"]["size"] == pytest.approx(expected)
+        assert book["portfolio"]["available"] == pytest.approx(10000 - expected)
+    for invalid in [None, 0, -1, float("nan"), float("inf")]:
+        with pytest.raises(ValueError):
+            Paper349Config(name="无效", risk_pct=invalid)
+
+
+def test_market_gap_respects_reservation_and_recalculates_risk():
+    cfg = Paper349Config(name="市价", risk_pct=0.1, entry_mode="market")
+    book = new_book(T, cfg.model_dump())
+    book["pool"] = {"NEWUSDT": AMOUNT}
+    item, = accept(book, [], [replace(signal(), confirmation_price=100.4)], T)
+    cap = item["plans"]["portfolio"]["cap"]
+    for price in (100.1, 101):
+        row = advance(item, list(bars([(price, 101.1, 99.9, 100)])))["portfolio"]
+        assert row["size"] <= cap
+        assert row["risk"] <= 10.00001
+        if price > 100.4:
+            assert row["size"] < cap
+        else:
+            assert row["size"] == pytest.approx(cap)
+
+
+def test_screen_counts_real_confirmation_window_and_reason(monkeypatch):
+    from app.services import strategy349_paper as paper
+
+    series = [Candle(T - i * STEP, 100, 101, 99, 100, 10) for i in range(60, 1, -1)]
+    series.append(Candle(T - STEP, 100, 100.5, 99.5, 100, 10))
+    candidate = replace(signal(), kind="C", status="waiting", confirmed_at=None)
+    groups = {
+        "ABC": [(len(series) - 2, candidate)],
+        "D": [(len(series) - 6, replace(candidate, kind="D", formed_at=T - 5 * STEP))],
+    }
+    monkeypatch.setattr(paper, "setup_groups", lambda *args, **kwargs: groups)
+    for adx in [31.9, 16.4]:
+        monkeypatch.setattr(paper.EntryContext, "adx_at", lambda *args: adx)
+        rows = []
+        assert paper.fresh_signals("NEWUSDT", series, None, None, rows) == []
+        row, = rows
+        assert row["expires"] == T + 2 * STEP and row["trigger"] == 100
+        if adx > 20:
+            assert row["status"] == "filtered" and "31.90" in row["reason"] and "< 20" in row["reason"]
+        else:
+            assert row["status"] == "waiting" and "高于 100" in row["reason"]
+    series[-1] = series[-1]._replace(close=100.25)
+    rows = []
+    confirmed = paper.fresh_signals("NEWUSDT", series, None, None, rows)
+    assert len(confirmed) == 1 and rows[0]["status"] == "confirmed"
+    assert candidate.confirmed_at is None
+
+
+def test_screen_scoped_results_and_persisted_decisions(database, monkeypatch):
+    run_id = worker.create_run(1, Paper349Config(name="主盘", risk_pct=8))["id"]
+    book = worker.paper_report(1, user_id=1, run_id=run_id)["book"]
+    other = new_book(T, Paper349Config(name="只空", side="short", excluded_symbols=["B"]).model_dump())
+    first, duplicate, second = signal(), replace(signal(), kind="E"), replace(signal(), symbol="BUSDT")
+    signals = [first, duplicate, second]
+    scan = dict(pool={"NEWUSDT": AMOUNT, "BUSDT": AMOUNT, "FAILUSDT": AMOUNT}, scan_at=T,
+                failed=["FAILUSDT"], failure_reasons={"FAILUSDT": "行情超时"}, screen_rows={})
+    for s in signals:
+        scan["screen_rows"].setdefault(s.symbol, []).append(dict(
+            symbol=s.symbol, status="confirmed", side=s.side, kind=s.kind, formed_at=s.formed_at
+        ))
+    selected = worker.apply_scan(book, scan, signals)
+    assert not worker.apply_scan(other, scan, signals)
+    assert len(other["screening"]) == 2
+    assert all(r["reason"] == "本盘仅做空" for r in other["screening"])
+    assert "screen_rows" not in book and "screen_rows" not in other
+    monkeypatch.setattr(worker, "now_ms", lambda: T + 1000)
+    worker.commit_tick(run_id, 0, T, book, {}, selected)
+    saved = worker.paper_report(1, user_id=1, run_id=run_id)
+    accepted, conflict, insufficient = saved["book"]["screening"]
+    assert accepted["status"] == "accepted" and len(saved["orders"]) == 1
+    assert "优先选择 D" in conflict["reason"]
+    assert insufficient["status"] == "filtered" and "可用资金" in insufficient["reason"]
+    assert scan["screen_rows"]["NEWUSDT"][0]["status"] == "confirmed"
+    assert saved["book"]["failure_reasons"] == {"FAILUSDT": "行情超时"}
+    worker.apply_scan(book, dict(pool={}, scan_at=T + STEP, scan_error="超时"), [])
+    assert book["screening"] == [] and book["failure_reasons"] == {}

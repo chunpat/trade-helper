@@ -23,6 +23,7 @@ from app.services.strategy349_paper import (
     new_book,
 )
 from app.services.strategy349_performance import performance, record_performance
+from app.services.strategy349_screening import account_decision, account_screen
 from app.services.strategy349_trend import Alignment
 from app.services.strategy349_universe import THRESHOLD, binance_pool, select_contracts
 
@@ -160,8 +161,14 @@ def commit_tick(run_id, previous, minute, book, updates, signals):
         observed = now_ms()
         if signals and observed >= minute + STEP:
             book["scan_error"] = "扫描跨过下一根 5 分钟收盘，未追补开仓"
+            for signal in signals:
+                account_decision(book, signal.symbol, "filtered", book["scan_error"])
             signals = []
-        if signals and run_id and state.status == "running" and state.changed_at < minute:
+        if signals and run_id and (state.status != "running" or state.changed_at >= minute):
+            for signal in signals:
+                account_decision(book, signal.symbol, "filtered", "扫描期间暂停或重启，本轮不接收新信号")
+            signals = []
+        if signals and run_id:
             for item in accept(book, current, signals, observed):
                 sig = item["signal"]
                 db.add(
@@ -222,7 +229,7 @@ async def scan_candidates(client, end, book, configs=None):
     for config in configs or [book.get("config", {})]:
         wanted.update(select_contracts(all_amounts, config))
     amounts = {s: v for s, v in all_amounts.items() if s in wanted}
-    book.update(pool=amounts, scan_at=end, failed=[], scan_error=None)
+    book.update(pool=amounts, scan_at=end, failed=[], scan_error=None, screen_rows={}, failure_reasons={})
     feed = binance_candles
     if not amounts:
         return []
@@ -241,12 +248,25 @@ async def scan_candidates(client, end, book, configs=None):
     market = MarketBreadth(benchmarks)
 
     async def inspect(symbol):
+        stage = "5 分钟 K 线"
         try:
             bars = await feed.load(client, symbol, end, 1)
+            stage = "1H / 4H 趋势行情"
             trend = references.get(symbol) or await alignment(symbol)
-            return fresh_signals(symbol, bars, trend, market)
-        except Exception:
+            stage = "形态计算"
+            rows = []
+            signals = fresh_signals(symbol, bars, trend, market, rows)
+            book["screen_rows"][symbol] = rows
+            return signals
+        except Exception as exc:
             book["failed"].append(symbol)
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason = f"币安返回 HTTP {exc.response.status_code}"
+            elif isinstance(exc, httpx.TimeoutException):
+                reason = "行情请求超时"
+            else:
+                reason = "数据缺失或不连续" if stage != "形态计算" else "指标计算异常"
+            book["failure_reasons"][symbol] = f"{stage} · {reason}"
             logger.warning("349 模拟盘跳过数据不足的合约 %s", symbol, exc_info=True)
             return None
 
@@ -260,7 +280,10 @@ async def scan_candidates(client, end, book, configs=None):
     tasks = {s: asyncio.create_task(bounded(s)) for s in amounts}
     try:
         done, pending = await asyncio.wait(tasks.values(), timeout=200)
-        book["failed"].extend(s for s, t in tasks.items() if t in pending)
+        for symbol, task in tasks.items():
+            if task in pending:
+                book["failed"].append(symbol)
+                book["failure_reasons"][symbol] = "本轮扫描超过 200 秒，未完成检查"
         return [s for t in tasks.values() if t in done for s in (t.result() or [])]
     finally:
         for task in tasks.values():
@@ -272,7 +295,11 @@ async def scan_candidates(client, end, book, configs=None):
 def apply_scan(book, scan, signals):
     """只把本盘达标的合约、故障和机会写入快照。已有订单单独推进。"""
     pool = select_contracts(scan["pool"], book["config"])
-    book.update({**scan, "pool": pool, "failed": [s for s in scan.get("failed", []) if s in pool]})
+    book.update(
+        scan_at=scan.get("scan_at"), scan_error=scan.get("scan_error"), pool=pool,
+        failed=[s for s in scan.get("failed", []) if s in pool],
+        failure_reasons={s: v for s, v in scan.get("failure_reasons", {}).items() if s in pool},
+    )
     # 同币同一轮只交给一个战法。先过滤方向，再按形成时间、战法代码选取。
     portfolio = "portfolio" in book
     side = book["config"].get("side", "both")
@@ -289,6 +316,7 @@ def apply_scan(book, scan, signals):
             selected[signal.symbol] = signal
         elif signal.kind in ("A", "D", "E"):
             selected.setdefault(signal.symbol, signal)
+    book["screening"] = account_screen(book, scan, selected)
     return [selected[symbol] for symbol in pool if symbol in selected]
 
 

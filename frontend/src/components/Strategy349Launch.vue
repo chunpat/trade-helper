@@ -71,10 +71,8 @@
             <el-input-number v-model="form.max_positions" :min="1" :max="50" :precision="0" controls-position="right" />
           </el-form-item>
           <el-form-item label="每单计划风险（余额 %）">
-            <el-input-number v-model="form.risk_pct" :min="0.01" :max="5" :step="0.05" :precision="2" controls-position="right" />
-          </el-form-item>
-          <el-form-item label="每单仓位上限（余额 %）">
-            <el-input-number v-model="form.size_pct" :min="0.1" :max="100" :step="1" :precision="2" controls-position="right" />
+            <el-input-number v-model="form.risk_pct" aria-label="每单风险比例" :min="0" :step="0.05" controls-position="right" />
+            <p v-if="!(form.risk_pct > 0)" class="invalid">风险比例需大于 0</p>
           </el-form-item>
           <el-form-item label="单笔止盈目标">
             <el-select v-model="form.target_mode" @change="changeTarget">
@@ -88,10 +86,11 @@
       </el-form>
       <div class="preview">
         <b>按初始资金估算</b>
-        <p>每单计划亏损预算 {{ amount(risk) }} U · 仓位最多 {{ amount(cap) }} U</p>
+        <p>每单计划亏损预算 {{ amount(risk) }} U · 按止损距离和费用反推仓位，最多使用可用余额。</p>
+        <p v-if="copy || lastConfig">新盘不设单笔仓位比例上限，旧盘原有设置不变。</p>
         <p>{{ targetNote }}</p>
       </div>
-      <p>按已结算余额、止损距离和费用计算仓位，不加杠杆。跳空可能超出预算。每次启动都会创建独立账户，原盘继续运行。</p>
+      <p>不加杠杆，不单独限制单笔仓位比例。跳空可能超出预算。每次启动都会创建独立账户，原盘继续运行。</p>
       <el-alert v-if="error" type="error" :title="error" :closable="false" />
     </div>
     <template #footer>
@@ -117,18 +116,17 @@ const copy = ref(false)
 const form = ref({})
 const units = { rr: '净利润 / 计划止损金额（倍）', usdt: '每单净利润（USDT）', pct: '仓位净收益率（%）' }
 const amount = n => Number.isFinite(n) ? n.toLocaleString('zh-CN', { maximumFractionDigits: 4 }) : '—'
-const cap = computed(() => form.value.capital * form.value.size_pct / 100)
 const risk = computed(() => form.value.capital * form.value.risk_pct / 100)
 const targetNote = computed(() => {
   const { target, target_mode: mode } = form.value
   if (mode === 'rr') return '按实际计划止损金额的 ' + amount(target) + ' 倍止盈，首笔净目标最多 ' + amount(target * risk.value) + ' U'
   if (mode === 'usdt') return '每笔净目标 ' + amount(target) + ' U，按实际仓位反推止盈价。无法达到的空头目标会跳过。'
-  if (mode === 'pct') return '首笔净目标最多 ' + amount(target * cap.value / 100) + ' U，按实际仓位计算。'
+  if (mode === 'pct') return '首笔净目标最多 ' + amount(target * form.value.capital / 100) + ' U，按实际仓位计算。'
   return '止盈价沿用 349 原策略。修改止盈只影响退出，候选信号仍按原规则筛选。'
 })
 const valid = computed(() => !validation.value && Number.isSafeInteger(form.value.min_quote_volume) &&
   form.value.min_quote_volume >= 0 && form.value.name?.trim() && form.value.entry_mode &&
-  ['capital', 'risk_pct', 'size_pct', 'max_positions', 'target'].every(k => Number.isFinite(form.value[k]) && form.value[k] > 0))
+  ['capital', 'risk_pct', 'max_positions', 'target'].every(k => Number.isFinite(form.value[k]) && form.value[k] > 0))
 function changeTarget(mode) {
   form.value.target = ({ rr: 2, usdt: 10, pct: 1, strategy: 2 })[mode]
 }
@@ -166,7 +164,7 @@ async function previewPool() {
   }
 }
 function apply(config, label) {
-  const defaults = { capital: 10000, risk_pct: 0.1, size_pct: 10, max_positions: 3, target_mode: 'strategy', target: 2,
+  const defaults = { capital: 10000, risk_pct: 0.1, size_pct: null, max_positions: 3, target_mode: 'strategy', target: 2,
     side: 'both', entry_mode: 'auto', min_quote_volume: defaultVolume, excluded_symbols: [] }
   const values = { ...defaults, ...config }
   form.value = { ...values, name: form.value.name, modes: ['portfolio'] }
@@ -189,7 +187,10 @@ async function launch() {
   busy.value = true
   error.value = ''
   try {
-    const run = await strategy349.startPaper({ ...form.value, name: form.value.name.trim(), excluded_symbols: parsed.value.symbols })
+    const run = await strategy349.startPaper({
+      ...form.value, name: form.value.name.trim(), excluded_symbols: parsed.value.symbols,
+      size_pct: null
+    })
     opened.value = false
     emit('started', run.id)
   } catch (e) {

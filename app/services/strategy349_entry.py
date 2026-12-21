@@ -83,28 +83,42 @@ class EntryContext:
         }
 
 
-def matches_regime(context, trend, period, i, signal):
+def regime_rejection(context, trend, period, i, signal):
+    """返回首个不满足的条件，研究回放与模拟盘使用相同的判定。"""
     periods, lookback, _, _ = CYCLE_RULES[period.hold_bars]
     end = signal.formed_at
     adx = context.adx_at(end)
     if adx is None:
-        return False
+        return "15 分钟行情不足，无法计算 ADX"
     d = 1 if signal.side == "long" else -1
     if signal.kind in ("A", "D", "E"):
         if adx < 25:
-            return False
+            return f"15m ADX {adx:.2f}，顺势要求 ≥ 25"
         for step in periods:
             series = context.short_directions if step < HOUR else trend.directions
-            if series.get(step, {}).get(end // step * step) != d:
-                return False
-        return True
+            actual = series.get(step, {}).get(end // step * step)
+            if actual != d:
+                label = f"{step // HOUR}H" if step >= HOUR else f"{step // 60000}m"
+                directions = {1: "上涨", -1: "下跌", 0: "震荡", None: "数据不足"}
+                return f"{label} 方向为{directions[actual]}，要求{directions[d]}"
+        return None
     if adx >= 20:
-        return False
+        return f"15m ADX {adx:.2f}，震荡反转要求 < 20"
     prior = context.bars[i - lookback : i]
     low, high = min(b.low for b in prior), max(b.high for b in prior)
     edge = (high - low) / 4
     b = context.bars[i]
-    return low < b.close < high and (b.low <= low + edge if d > 0 else b.high >= high - edge)
+    if not low < b.close < high:
+        return f"形态收盘 {b.close:.8g} 未回到前 {lookback} 根区间 ({low:.8g}, {high:.8g})"
+    if d > 0 and b.low > low + edge:
+        return f"最低价 {b.low:.8g} 未进入区间下 25%，要求 ≤ {low + edge:.8g}"
+    if d < 0 and b.high < high - edge:
+        return f"最高价 {b.high:.8g} 未进入区间上 25%，要求 ≥ {high - edge:.8g}"
+    return None
+
+
+def matches_regime(context, trend, period, i, signal):
+    return regime_rejection(context, trend, period, i, signal) is None
 
 
 def atr_levels(bars, period, i, signal, *, step=STEP):
