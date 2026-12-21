@@ -1,0 +1,53 @@
+"""模拟盘启动时冻结配置，调整参数时复制创建新盘。"""
+
+import re
+import unicodedata
+from typing import List, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.services.strategy349_universe import THRESHOLD
+
+
+class Paper349Config(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=48)
+    capital: float = Field(default=10000, ge=10, le=1e9)
+    risk_pct: float = Field(default=0.1, ge=0.01, le=5)
+    size_pct: float = Field(default=10, ge=0.1, le=100)
+    max_positions: int = Field(default=3, ge=1, le=50)
+    target_mode: Literal["strategy", "rr", "usdt", "pct"] = "strategy"
+    target: float = Field(default=2, gt=0, le=1e9)
+    modes: List[Literal["direct", "retest", "market"]] = Field(
+        default_factory=lambda: ["direct", "retest"], min_length=1, max_length=3
+    )
+    side: Literal["both", "long", "short"] = "both"
+
+    min_quote_volume: int = Field(default=THRESHOLD, ge=0, le=10**15, strict=True)
+    excluded_symbols: List[str] = Field(default_factory=list, max_length=1000)
+
+    @field_validator("excluded_symbols")
+    @classmethod
+    def normalize_exclusions(cls, values):
+        result = {}
+        for raw in values:
+            token = unicodedata.normalize("NFKC", raw).strip().upper()
+            base = re.sub(r"[-_/]?USDT$", "", token)
+            if not base.isalnum() or len(base) > 60:
+                raise ValueError("排除币种请填写币名或 USDT 永续合约代码")
+            result[base + "USDT"] = None
+        return list(result)
+
+    @model_validator(mode="after")
+    def validate_parameters(self):
+        if len(set(self.modes)) != len(self.modes):
+            raise ValueError("同一入场模式只能选一次")
+        if self.target_mode in ("rr", "pct") and self.target > 100:
+            raise ValueError("净盈亏比和净收益率输入值不能超过 100")
+        return self
+
+
+class Paper349Control(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["running", "paused"]

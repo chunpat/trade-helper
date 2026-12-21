@@ -72,6 +72,7 @@ def init_db():
     )
     from app.models.polymarket_cache import PolymarketCacheEntry
     from app.models.notification import NotificationChannelConfig, NotificationDeliveryLog
+    from app.models.strategy349_paper import Paper349Order, Paper349Run, Paper349State, Paper349Trade
     from app.models.polymarket_copy import (
         PolymarketCopySignalLog,
         PolymarketCopySimulationRun,

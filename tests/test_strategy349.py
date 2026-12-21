@@ -131,6 +131,7 @@ async def test_partial_failure_and_rollover(monkeypatch):
     monkeypatch.setattr(market.okx_candles, "context", fake_context)
     first = await instance.scan()
     assert first["failed"] == ["BAD"] and len(first["markets"]) == 1
+    assert first["timings"]["60"] == {"step_ms": STEP, "wait_bars": engine.WAIT, "hold_bars": engine.HOLD}
     assert await instance.scan() == first and len(calls) == 2
     first["updated"] -= 31_000
     assert (await instance.scan())["failed"] == ["BAD"]
@@ -219,6 +220,10 @@ async def test_scan_and_backtest_share_source_and_never_reuse_other_market(monke
         calls.append((symbol, days))
         return [bar(i) for i in range(888)]
 
+    async def pool(end):
+        return {"BTCUSDT": 200_000_000}
+
+    monkeypatch.setattr(service.binance_pool, "at", pool)
     for feed in (market.binance_candles, market.okx_candles):
         monkeypatch.setattr(feed, "symbols", feed.symbols[:1])
         monkeypatch.setattr(feed, "load", fake_load)
@@ -513,3 +518,69 @@ def test_live_only_uses_fixed_exit_and_backtest_is_independent(monkeypatch):
     assert row["close_net_pct"] == row["best_close_pct"] == engine.net_return(1, 102, 104)
     assert service.snapshot("BTC", bars, {})["signals"][0]["status"] == "timeout"
     assert s.status == "waiting"
+
+
+@pytest.mark.parametrize("key,wait,hold", [("15", 1, 3), ("60", 3, 12), ("240", 6, 48)])
+@pytest.mark.parametrize("side,d", [("long", 1), ("short", -1)])
+def test_period_confirmation_and_exit_boundaries(key, wait, hold, side, d):
+    period = engine.PERIODS[key]
+    quiet = [bar(i) for i in range(wait)]
+    cross = bar(wait - 1, 100, 103, 97, 100 + 2 * d)
+    confirmed = quiet[:-1] + [cross]
+    assert follow(signal(side), quiet + [cross], period=period).status == "expired"
+    assert follow(signal(side), confirmed, period=period).confirmed_at == wait * STEP
+    future = confirmed + [bar(i) for i in range(wait, wait + hold)]
+    assert follow(signal(side), future[:-1], period=period).status == "tracking"
+    closed = follow(signal(side), future, period=period)
+    assert closed.status == "timeout" and closed.held == hold
+    assert closed.exit_at == (wait + hold) * STEP
+    # 到期同根先看止损，再看到时退出。
+    assert (
+        follow(signal(side), future[:-1] + [bar(wait + hold - 1, 100, 109, 91)], period=period).status
+        == "stop"
+    )
+
+
+def test_period_profiles_replay_entries_and_conflicts_independently(monkeypatch):
+    bars = [bar(i) for i in range(WARMUP + 62)]
+    entries = []
+    for i in (WARMUP, WARMUP + 5):
+        candidate = signal()
+        candidate.formed_at = (i + 1) * STEP
+        entries.append((i, candidate))
+        bars[i + 1] = bar(i + 1, 100, 103, 99, 102)
+    monkeypatch.setattr(engine, "setups", lambda *args: entries)
+    history = backtest("BTC", bars)
+    live = service.snapshot("BTC", bars, {})
+    for key, count, held in [("15", 2, 3), ("60", 1, 12), ("240", 1, 48)]:
+        report = history if key == "60" else history["periods"][key]
+        market_row = live if key == "60" else live["periods"][key]
+        trades = report["profiles"]["cost"]["trades"]
+        assert len(trades) == len(market_row["profiles"]["cost"]) == count
+        assert all(t["held"] == held and t["status"] == "timeout" for t in trades)
+        assert report["total"]["extended_count"] == 0
+        assert [r["exit_at"] for r in market_row["profiles"]["cost"]] == [
+            t["exit_at"] for t in reversed(trades)
+        ]
+    assert all(s.status == "waiting" for _, s in entries)
+
+
+def test_period_late_breakout_only_confirms_longest_window(monkeypatch):
+    bars = [bar(i) for i in range(WARMUP + 6)]
+    bars[-1] = bar(WARMUP + 5, 100, 103, 99, 102)
+    candidate = signal()
+    candidate.formed_at = (WARMUP + 1) * STEP
+    monkeypatch.setattr(engine, "setups", lambda *args: [(WARMUP, candidate)])
+    live = service.snapshot("BTC", bars, {})
+    assert live["signals"][0]["status"] == live["periods"]["15"]["signals"][0]["status"] == "expired"
+    assert live["periods"]["240"]["signals"][0]["status"] == "confirmed"
+    bars.append(bar(WARMUP + 6, 102, 109, 100, 108))
+    history = backtest("BTC", bars)
+    assert history["total"]["count"] == history["periods"]["15"]["total"]["count"] == 0
+    assert history["periods"]["240"]["total"]["count"] == 1
+
+
+def test_period_experiments_do_not_inherit_original_exit_extensions():
+    for key in ("15", "240"):
+        with pytest.raises(ValueError, match="60 分钟"):
+            follow(signal(), [], exit_rule="runner", period=engine.PERIODS[key])

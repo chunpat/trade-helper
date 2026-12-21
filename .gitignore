@@ -12,3 +12,4 @@ dist/
 scripts/polymarket_rust_probe/*
 
 *.zip
+.cache/349-minute/

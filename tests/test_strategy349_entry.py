@@ -114,3 +114,17 @@ async def test_btc_failure_does_not_drop_other_variants_or_poison_cache(monkeypa
     assert second["profiles"]["cost"]["total"] == second["entry_study"]["ABC"]["control"]["total"]
     assert await instance.history("ETHUSDT", 7) is second
     assert calls == ["ETHUSDT", "BTCUSDT"] * 2
+
+
+def test_study_matches_fixed_holding_period_for_same_setup():
+    bars = [bar(i, 99.5, 101, 99, 100.5) for i in range(WARMUP)]
+    bars[-10] = bar(WARMUP - 10, 99, 102, 95, 100, 30)
+    bars.append(bar(WARMUP, 97, 98, 95.3, 97.2, 12))
+    bars.append(bar(WARMUP + 1, 97, 100, 96, 99))
+    bars.extend(bar(i, 99, 100, 98, 99) for i in range(WARMUP + 2, WARMUP + 52))
+    result = study.history_with_study("BTCUSDT", bars, frames(len(bars) * STEP), None)
+    for key in ("15", "60", "240"):
+        report = result if key == "60" else result["periods"][key]
+        control = report["entry_study"]["ABC"]["control"]
+        assert control["total"] == report["profiles"]["cost"]["total"]
+        assert control["total"]["avg_minutes"] == int(key)

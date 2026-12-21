@@ -12,10 +12,36 @@ LABELS = {"A": "均线回踩", "B": "背离反转", "C": "二次回踩"}
 WAIT = 3
 HOLD = 12
 EXTENDED_HOLD = 36
-EXIT_WINDOWS = {"fixed": HOLD, "extend": EXTENDED_HOLD, "protect": HOLD, "runner": EXTENDED_HOLD}
+EXIT_RULES = ("fixed", "extend", "protect", "runner")
 FEE = 0.0005
 SLIPPAGE = 0.0002
+TAKER_COST = FEE + SLIPPAGE
 MODES = ("base", "cost", "strict")
+
+
+@dataclass(frozen=True)
+class HoldingPeriod:
+    wait_bars: int
+    hold_bars: int
+
+    def max_hold(self, exit_rule):
+        if exit_rule == "managed":
+            return 2 * self.hold_bars
+        if exit_rule != "fixed" and self != ORIGINAL:
+            raise ValueError("退出实验仅适用于原版 60 分钟持仓")
+        return EXTENDED_HOLD if exit_rule in ("extend", "runner") else self.hold_bars
+
+    def window(self, exit_rule="fixed"):
+        # 预热和回放都要覆盖等待确认及持仓两段时间。
+        return self.wait_bars + self.max_hold(exit_rule)
+
+    def timing(self):
+        return dict(step_ms=STEP, wait_bars=self.wait_bars, hold_bars=self.hold_bars)
+
+
+ORIGINAL = HoldingPeriod(WAIT, HOLD)
+# 实验档仍用 5 分钟形态，只改变等待确认和最多持有的根数。
+PERIODS = {"15": HoldingPeriod(1, 3), "60": ORIGINAL, "240": HoldingPeriod(6, 48)}
 
 
 @dataclass
@@ -56,11 +82,11 @@ def choppy(closes, i):
     return sum(a != b for a, b in zip(sides, sides[1:])) >= 3
 
 
-def setups(symbol: str, bars: List[Candle], window=HOLD, *, step=STEP, start=None):
+def setups(symbol: str, bars: List[Candle], window=ORIGINAL.window(), *, step=STEP, start=None):
     closes = [b.close for b in bars]
     momentum = macd(bars)
     # 额外回看窗口使跨日未结束的形态也能参与去重。
-    first = WARMUP - WAIT - window - 1 if start is None else start
+    first = WARMUP - window - 1 if start is None else start
     m15_periods = 3 * STEP // step
     hour_size = 12 * STEP // step
     for i in range(first, len(bars)):
@@ -137,11 +163,11 @@ def setups(symbol: str, bars: List[Candle], window=HOLD, *, step=STEP, start=Non
                 )
 
 
-def continuation_setups(symbol, bars, trend, window=HOLD, *, step=STEP, start=None):
+def continuation_setups(symbol, bars, trend, window=ORIGINAL.window(), *, step=STEP, start=None):
     """D、E 是独立研究形态，多空镜像。记录突破，最多等六根，只检查首次回测边界。"""
     closes = [b.close for b in bars]
     breakout = None
-    first = WARMUP - WAIT - window - 1 if start is None else start
+    first = WARMUP - window - 1 if start is None else start
     for i in range(first - 6, len(bars)):
         b = bars[i]
         end = b.time + step
@@ -209,18 +235,19 @@ def continuation_setups(symbol, bars, trend, window=HOLD, *, step=STEP, start=No
                 break
 
 
-def entry_metrics(s: Signal, price: float):
+def entry_metrics(s: Signal, price: float, entry_cost=TAKER_COST):
     """按同一套双边成本计算目标净空间、止损风险和保本退出价。"""
     d = 1 if s.side == "long" else -1
-    cost = FEE + SLIPPAGE
-    reward = d * (s.target - price) - cost * (price + s.target)
-    risk = d * (price - s.stop) + cost * (price + s.stop)
+    cost = TAKER_COST
+    adjustment = (entry_cost - cost) * price
+    reward = d * (s.target - price) - cost * (price + s.target) - adjustment
+    risk = d * (price - s.stop) + cost * (price + s.stop) + adjustment
     return dict(
         reference=price,
         net_rr=reward / risk,
         reward_pct=100 * reward / price,
         risk_pct=100 * risk / price,
-        breakeven=price * (d + cost) / (d - cost),
+        breakeven=price * (d + entry_cost) / (d - cost),
     )
 
 
@@ -231,9 +258,11 @@ def blocked(s, mode, price, stage):
     levels = entry_metrics(s, price)
     if levels["reward_pct"] <= 1e-12:
         reason = "cost"
+    elif mode == "space" and levels["reward_pct"] < 0.28:
+        reason = "space"
     elif mode == "strict" and s.alignment != (1 if s.side == "long" else -1):
         reason = "missing" if s.alignment is None else "trend"
-    elif mode == "strict" and levels["net_rr"] < 1:
+    elif mode in ("strict", "space") and levels["net_rr"] < 1:
         reason = "ratio"
     else:
         return False
@@ -242,46 +271,82 @@ def blocked(s, mode, price, stage):
     return True
 
 
-def net_return(d, entry, price):
-    return 100 * (d * (price - entry) - (FEE + SLIPPAGE) * (entry + price)) / entry
+def net_return(d, entry, price, entry_cost=TAKER_COST):
+    costs = TAKER_COST * (entry + price) + (entry_cost - TAKER_COST) * entry
+    return 100 * (d * (price - entry) - costs) / entry
 
 
-def follow(signal: Signal, future: List[Candle], mode="base", exit_rule="fixed") -> Signal:
-    """先确认再在下一根开盘模拟成交。单根同时触及止盈止损时，按止损计算。"""
-    s = signal
+def confirmed_open(s, future, mode, period, *, step=STEP):
+    """两种成交方式共用相同的信号门槛。返回确认后的首根索引，只读该根开盘价。"""
     d = 1 if s.side == "long" else -1
     if blocked(s, mode, s.trigger, "trigger"):
-        return s
-    limit = HOLD
-    for n, bar in enumerate(future, 1):
+        return None
+    for n, bar in enumerate(future[:period.wait_bars], 1):
+        adverse, favorable = (bar.low, bar.high) if d == 1 else (bar.high, bar.low)
+        if d * (adverse - s.stop) <= 0:
+            s.status = "invalid"
+            return None
+        if d * (favorable - s.target) >= 0:
+            s.status = "missed"
+            return None
+        if d * (bar.close - s.trigger) > 0:
+            if blocked(s, mode, bar.close, "close"):
+                return None
+            s.confirmation_price = bar.close
+            s.confirmed_at = bar.time + step
+            s.status = "confirmed"
+            if n == len(future):
+                return None
+            price = future[n].open
+            if d * (price - s.stop) <= 0 or d * (s.target - price) <= 0:
+                s.status = "gap"
+                return None
+            if blocked(s, mode, price, "open"):
+                return None
+            return n
+    if len(future) >= period.wait_bars:
+        s.status = "expired"
+    return None
+
+
+def follow(signal: Signal, future: List[Candle], mode="base", exit_rule="fixed", period=ORIGINAL) -> Signal:
+    """确认后下一根开盘模拟成交。"""
+    period.max_hold(exit_rule)
+    first = confirmed_open(signal, future, mode, period)
+    if first is None:
+        return signal
+    signal.entry = future[first].open
+    return manage_position(signal, future[first:], exit_rule, period)
+
+
+def manage_position(
+    s, bars, exit_rule, period, *, entry_cost=TAKER_COST, intrabar_fill=False, step=STEP
+):
+    """从实际成交所在 K 线开始计时，同根触及止盈止损按止损处理。"""
+    # period 按执行 K 线根数计。止盈止损逐根检查，主动减仓和延时仍每持满 5 分钟判断。
+    if step <= 0 or STEP % step:
+        raise ValueError("执行周期必须能整除 5 分钟")
+    cadence = STEP // step
+    s.status = "tracking"
+    max_hold = period.max_hold(exit_rule)
+    d = 1 if s.side == "long" else -1
+    levels = entry_metrics(s, s.entry, entry_cost)
+    limit = period.hold_bars
+    early_exit = False
+    for bar in bars:
+        if early_exit:
+            # 上一根收盘决定减损，下一根开盘退出，不计入该根盘中波动。
+            s.status, s.exit_at, s.exit_price = "early", bar.time, bar.open
+            s.net_pct = net_return(d, s.entry, s.exit_price, entry_cost)
+            break
         adverse, favorable = (bar.low, bar.high) if d == 1 else (bar.high, bar.low)
         # 优先检查上一根收盘后已生效的止损，不能用本根收盘价回填盘中止损。
         stop = s.trailing_stop if s.trailing_stop is not None else s.stop
         stop_hit = d * (adverse - stop) <= 0
         target_hit = d * (favorable - s.target) >= 0
-        if s.confirmed_at is None:
-            if stop_hit or target_hit:
-                s.status = "invalid" if stop_hit else "missed"
-                break
-            if d * (bar.close - s.trigger) > 0:
-                if blocked(s, mode, bar.close, "close"):
-                    return s
-                s.confirmation_price = bar.close
-                s.confirmed_at = bar.time + STEP
-                s.status = "confirmed"
-            elif n == WAIT:
-                s.status = "expired"
-                break
-            continue
-        if s.entry is None:
-            if d * (bar.open - s.stop) <= 0 or d * (s.target - bar.open) <= 0:
-                s.status = "gap"
-                break
-            if blocked(s, mode, bar.open, "open"):
-                return s
-            s.entry = bar.open
-            s.status = "tracking"
-            levels = entry_metrics(s, s.entry)
+        if intrabar_fill and s.held == 0:
+            # 无法判断本根高低点先后，收盘越过目标才可确认成交后触达止盈。
+            target_hit = d * (bar.close - s.target) >= 0
         s.held += 1
         if stop_hit:
             s.status = "trailing" if s.trailing_stop is not None else "stop"
@@ -290,32 +355,42 @@ def follow(signal: Signal, future: List[Candle], mode="base", exit_rule="fixed")
             s.status, s.exit_price = "target", s.target
         elif s.held == limit:
             s.status, s.exit_price = "timeout", bar.close
+        elif s.held % cadence:
+            continue
         else:
-            net = net_return(d, s.entry, bar.close)
+            net = net_return(d, s.entry, bar.close, entry_cost)
             s.close_net_pct = net
             s.best_close_pct = net if s.best_close_pct is None else max(s.best_close_pct, net)
-            # 在第 11 根收盘时决定是否取消第 12 根的定时退出。
-            if exit_rule in ("extend", "runner") and s.held == HOLD - 1 and net > 0:
-                limit = EXTENDED_HOLD
+            # 管理实验在持有过半后检查亏损，原版退出不受影响。
+            if (
+                exit_rule == "managed"
+                and s.held >= (period.hold_bars + 1) // 2
+                and net <= -levels["risk_pct"] / 2
+            ):
+                early_exit = True
+            if max_hold > limit and s.held == period.hold_bars - cadence and net > 0:
+                limit = max_hold
+                if exit_rule == "managed":
+                    s.trailing_stop = levels["breakeven"]
             if exit_rule in ("protect", "runner") and net >= levels["risk_pct"]:
                 # 收盘净浮盈足以覆盖初始止损风险后，跟随一个初始价差，只收紧、不放宽。
                 proposed = bar.close - d * abs(s.entry - s.stop)
                 s.trailing_stop = d * max(d * stop, d * levels["breakeven"], d * proposed)
             continue
-        s.exit_at = bar.time + STEP
-        s.net_pct = net_return(d, s.entry, s.exit_price)
+        s.exit_at = bar.time + step
+        s.net_pct = net_return(d, s.entry, s.exit_price, entry_cost)
         if s.status == "trailing" and abs(s.net_pct) < 1e-12:
             s.net_pct = 0.0
         break
     return s
 
 
-def simulate(bars, candidates, trend, mode="base", exit_rule="fixed"):
+def simulate(bars, candidates, trend, mode="base", exit_rule="fixed", period=ORIGINAL):
     signals = []
     for i, s in candidates:
         sample = replace(s, alignment=trend.at(s.formed_at))
-        end = i + 1 + WAIT + EXIT_WINDOWS[exit_rule]
-        signals.append(follow(sample, bars[i + 1 : end], mode, exit_rule))
+        end = i + 1 + period.window(exit_rule)
+        signals.append(follow(sample, bars[i + 1 : end], mode, exit_rule, period))
     # 同币种先确认者优先，持有期内不叠加。排序只依赖确认时刻，不依赖未来收益。
     free_at = 0
     result = []
@@ -344,11 +419,23 @@ def setup_groups(symbol, bars, trend, window, **timeframe):
     return candidates
 
 
-def run_profiles(symbol, bars, trend, exit_rule="fixed", candidates=None):
+def side_groups(groups, side):
+    # 在模拟和同合约去重之前分流，不能从双向交易记录中事后筛选。
+    if side == "both":
+        return groups
+    if side not in ("long", "short"):
+        raise ValueError("无效的 349 交易方向")
+    return {k: [(i, s) for i, s in entries if s.side == side] for k, entries in groups.items()}
+
+
+def run_profiles(symbol, bars, trend, exit_rule="fixed", candidates=None, period=ORIGINAL, side="both"):
     if candidates is None:
-        candidates = setup_groups(symbol, bars, trend, EXIT_WINDOWS[exit_rule])
+        candidates = setup_groups(symbol, bars, trend, period.window(exit_rule))
+    candidates = side_groups(candidates, side)
     return {
-        mode: {k: simulate(bars, entries, trend, mode, exit_rule) for k, entries in candidates.items()}
+        mode: {
+            k: simulate(bars, entries, trend, mode, exit_rule, period) for k, entries in candidates.items()
+        }
         for mode in MODES
     }
 
@@ -358,7 +445,7 @@ def trade_details(s):
     return dict(asdict(s), gross_pct=gross, cost_pct=gross - s.net_pct)
 
 
-def metrics(trades):
+def metrics(trades, period=ORIGINAL, *, entry_cost=TAKER_COST):
     values = [s.net_pct for s in trades]
     equity = peak = 1.0
     drawdown = 0.0
@@ -369,7 +456,7 @@ def metrics(trades):
     wins = [v for v in values if v > 0]
     losses = [v for v in values if v < 0]
     n = len(values)
-    costs = [100 * (FEE + SLIPPAGE) * (s.entry + s.exit_price) / s.entry for s in trades]
+    costs = [100 * (entry_cost + TAKER_COST * s.exit_price / s.entry) for s in trades]
     return dict(
         count=n,
         gross_pct=(fsum(values) + fsum(costs)) / n if n else None,
@@ -380,7 +467,7 @@ def metrics(trades):
         avg_win_pct=fsum(wins) / len(wins) if wins else None,
         avg_loss_pct=fsum(losses) / len(losses) if losses else None,
         avg_minutes=fsum(s.held for s in trades) * STEP / 60000 / n if n else None,
-        extended_count=sum(s.held > HOLD for s in trades),
+        extended_count=sum(s.held > period.hold_bars for s in trades),
         trailing_count=sum(s.status == "trailing" for s in trades),
         mean_pct=fsum(values) / n if n else None,
         return_pct=100 * (equity - 1) if n else None,
@@ -388,48 +475,63 @@ def metrics(trades):
     )
 
 
-def summarize(signals):
+def summarize(signals, period=ORIGINAL):
     trades = [s for s in signals if s.net_pct is not None]
     return dict(
-        total=metrics(trades),
+        total=metrics(trades, period),
         pending=sum(s.status in ("confirmed", "tracking", "waiting") for s in signals),
         rejected=dict(Counter(s.blocked for s in signals if s.blocked)),
         trades=[trade_details(s) for s in reversed(trades)],
     )
 
 
-def summarize_profile(strategies):
+def summarize_profile(strategies, period=ORIGINAL):
     signals = strategies["ABC"]
     return dict(
-        **summarize(signals),
-        groups={k: metrics([s for s in signals if s.kind == k and s.net_pct is not None]) for k in LABELS},
-        experiments={k: summarize(v) for k, v in strategies.items() if k != "ABC"},
+        **summarize(signals, period),
+        groups={
+            k: metrics([s for s in signals if s.kind == k and s.net_pct is not None], period) for k in LABELS
+        },
+        experiments={k: summarize(v, period) for k, v in strategies.items() if k != "ABC"},
     )
 
 
-def exit_reports(symbol, bars, trend):
+def period_report(profiles, period):
+    return dict(
+        timing=period.timing(),
+        **summarize_profile(profiles["base"], period),
+        profiles={k: summarize_profile(v, period) for k, v in profiles.items() if k != "base"},
+    )
+
+
+def exit_reports(symbol, bars, trend, side="both"):
     # 不同持仓上限需要不同的跨期去重预热，原版保留原有预热窗口。
     candidates = {}
     reports = {}
-    for rule, window in EXIT_WINDOWS.items():
+    for rule in EXIT_RULES:
+        window = ORIGINAL.window(rule)
         if window not in candidates:
             candidates[window] = setup_groups(symbol, bars, trend, window)
-        profiles = run_profiles(symbol, bars, trend, rule, candidates[window])
-        reports[rule] = dict(
-            **summarize_profile(profiles.pop("base")),
-            profiles={mode: summarize_profile(groups) for mode, groups in profiles.items()},
-        )
+        profiles = run_profiles(symbol, bars, trend, rule, candidates[window], side=side)
+        reports[rule] = period_report(profiles, ORIGINAL)
     return reports
 
 
-def backtest(symbol, bars, frames=None):
-    reports = exit_reports(symbol, bars, Alignment(frames or {}))
+def backtest(symbol, bars, frames=None, side="both"):
+    trend = Alignment(frames or {})
+    reports = exit_reports(symbol, bars, trend, side)
     return dict(
         symbol=symbol,
+        side=side,
         start=bars[WARMUP].time,
         end=bars[-1].time + STEP,
         fee_pct=100 * FEE,
         slippage_pct=100 * SLIPPAGE,
         **reports.pop("fixed"),
         exits=reports,
+        periods={
+            key: period_report(run_profiles(symbol, bars, trend, period=period, side=side), period)
+            for key, period in PERIODS.items()
+            if period != ORIGINAL
+        },
     )

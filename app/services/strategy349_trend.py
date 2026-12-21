@@ -26,9 +26,9 @@ def macd(bars):
     return result
 
 
-def aggregate(bars, periods):
-    """把连续的 5 分钟线按 UTC 聚合，跳过首尾不完整的周期。"""
-    start = -(bars[0].time // STEP) % periods
+def aggregate(bars, periods, *, step=STEP):
+    """把连续的 K 线按 UTC 聚合，跳过首尾不完整的周期。"""
+    start = -(bars[0].time // step) % periods
     result = []
     for i in range(start, len(bars) - periods + 1, periods):
         chunk = bars[i : i + periods]

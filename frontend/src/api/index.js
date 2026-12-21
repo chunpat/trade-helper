@@ -212,9 +212,14 @@ api.interceptors.response.use(
 )
 
 export const strategy349 = {
-  scan() { return api.get('/strategy-349/scan', { timeout: 50000 }) },
-  backtest(symbol, days) {
-    return api.get('/strategy-349/backtest', { params: { symbol, days }, timeout: 55000 })
+  paper(page = 1, runId = 0) { return api.get('/strategy-349/paper', { params: { page, run_id: runId } }) },
+  paperUniverse() { return api.get('/strategy-349/paper/universe', { timeout: 12000 }) },
+  paperRuns() { return api.get('/strategy-349/paper/runs') },
+  startPaper(params) { return api.post('/strategy-349/paper/runs', params) },
+  controlPaper(id, status) { return api.patch('/strategy-349/paper/runs/' + id, { status }) },
+  scan(side = 'both') { return api.get('/strategy-349/scan', { params: { side }, timeout: 115000 }) },
+  backtest(symbol, days, side = 'both') {
+    return api.get('/strategy-349/backtest', { params: { symbol, days, side }, timeout: 55000 })
   }
 }
 

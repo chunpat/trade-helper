@@ -21,6 +21,7 @@ from app.services.polymarket_copy_runner_service import polymarket_copy_runner_s
 from app.services.polymarket_trader_cache_service import polymarket_trader_cache_service
 from app.services.position_sync import get_position_sync_from_env
 from app.services.ws_broadcast import manager as ws_manager
+from app.services.strategy349_paper_runner import paper349_runner
 
 app = FastAPI(
     title=os.getenv("APP_NAME", "Trade Helper"),
@@ -97,6 +98,12 @@ async def startup_event():
     else:
         logging.info("startup: market poller disabled")
 
+    default_paper = os.getenv("STRATEGY349_MARKET_SOURCE", "binance").strip().lower() == "binance"
+    app.state.paper349 = None
+    if app.state.market_poller is not None and _read_bool_env("START_STRATEGY349_PAPER", default_paper):
+        app.state.paper349 = paper349_runner
+        _schedule_service_start(paper349_runner, "349 paper")
+
     if _read_bool_env("START_POSITION_SYNC", True):
         logging.info("startup: initializing position sync")
         app.state.position_sync = get_position_sync_from_env()
@@ -144,6 +151,8 @@ async def shutdown_event():
     """Cleanup on shutdown"""
     for handle in getattr(app.state, "background_start_handles", []):
         handle.cancel()
+    if getattr(app.state, "paper349", None):
+        app.state.paper349.stop()
     # stop market-data poller if running
     poller = getattr(app.state, "market_poller", None)
     if poller:

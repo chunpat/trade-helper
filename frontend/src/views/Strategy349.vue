@@ -3,18 +3,36 @@
     <header class="toolbar">
       <div>
         <h1>349 战法监控</h1>
-        <p>{{ sourceLabel }} · USDT 永续合约 · 5 分钟收盘确认 · 仅供观察，不自动交易</p>
+        <p v-if="tab === 'paper'">币安 USDT 永续 · 我的模拟盘 · 仅使用公开行情</p>
+        <p v-else>{{ sourceLabel }} · USDT 永续合约 · 5 分钟收盘确认 · 仅供观察，不自动交易</p>
       </div>
       <div class="actions">
-        <el-button text @click="showRules = true">判定规则</el-button>
+        <el-button v-if="tab !== 'paper'" text @click="showRules = true">判定规则</el-button>
         <el-radio-group v-model="tab">
           <el-radio-button value="scan">机会监控</el-radio-button>
+          <el-radio-button value="paper">模拟实盘</el-radio-button>
           <el-radio-button value="test">历史回测</el-radio-button>
           <el-radio-button value="study">入场研究</el-radio-button>
         </el-radio-group>
       </div>
     </header>
-    <div v-if="tab !== 'study'" class="actions">
+    <strategy349-paper v-if="tab === 'paper'" :zone="zone" />
+    <div v-if="tab !== 'paper'" class="actions">
+      <strong>交易方向</strong>
+      <el-radio-group v-model="side" :disabled="testing || loading" size="small" aria-label="交易方向">
+        <el-radio-button v-for="(name, key) in sideNames" :key="key" :value="key">{{ name }}</el-radio-button>
+      </el-radio-group>
+      <p>{{ side === 'both' ? '多空共用组内持仓名额，先确认者优先。' : '仅保留所选方向的候选，再独立判断确认和持仓冲突。' }}</p>
+    </div>
+    <div v-if="tab !== 'paper'" class="actions">
+      <strong>持仓上限</strong>
+      <el-radio-group v-model="periodKey" size="small" aria-label="持仓上限">
+        <el-radio-button v-for="(label, key) in periodNames" :key="key" :value="key"
+          :disabled="key !== '60' && !supportsPeriod(key)">{{ label }}</el-radio-button>
+      </el-radio-group>
+      <p>形态有效 {{ timing.waitMinutes }} 分钟（{{ timing.waitBars }} 根） · 确认后下一根开盘模拟入场 · 固定退出最多持有 {{ timing.holdBars }} 根</p>
+    </div>
+    <div v-if="tab === 'scan' || tab === 'test'" class="actions">
       <el-radio-group v-model="mode" size="small" aria-label="入场过滤">
         <el-radio-button v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</el-radio-button>
       </el-radio-group>
@@ -23,14 +41,17 @@
 
     <template v-if="tab === 'scan'">
       <div class="toolbar">
-        <p>{{ current ? '最近收盘 ' + stamp(current.end) : '暂无有效收盘快照' }} · 每分钟检查更新</p>
+        <p><span v-if="current?.source === 'binance'">24 小时成交额 &gt; 1 亿 USDT · 每 5 分钟更新合约池 · </span>{{ current ? '最近收盘 ' + stamp(current.end) : '暂无有效收盘快照' }} · 每分钟检查更新</p>
         <el-button size="small" :loading="loading" @click="refresh">刷新行情</el-button>
       </div>
       <el-alert v-if="scanError || stale" type="error" :closable="false"
         :title="scanError || '已进入新的收盘周期，旧信号已隐藏，正在等待最新行情'" />
       <el-alert v-if="current?.failed.length" type="warning" :closable="false"
         :title="'以下合约行情不可用，未参与本轮判断：' + current.failed.map(base).join('、')" />
-      <strategy349-trend v-if="available" class="panel" :markets="current.markets" :zone="zone" @choose="focusMarket" />
+      <p v-if="current?.breadth">当前合约池方向 · {{ current.breadth.direction > 0 ? '上涨' : current.breadth.direction < 0 ? '下跌' : '' }}{{ current.breadth.phase }}
+        · 1H / 4H 同涨 {{ current.breadth.up }}，同跌 {{ current.breadth.down }}，共 {{ current.breadth.total }} 个合约。入场研究和模拟盘另用固定 16 合约判断大盘方向。</p>
+      <strategy349-trend v-if="available" class="panel" :markets="current.markets" :zone="zone"
+        :signals="rows" :mode-name="sideNames[side] + ' · ' + modes[mode]" :timing="timing" :end="current.end" @choose="focusMarket" />
       <div class="stats">
         <div><span>已扫描合约</span><b>{{ current ? current.markets.length + ' / ' + current.symbols.length : '—' }}</b></div>
         <div><span>本根新确认</span><b class="positive">{{ count('confirmed') }}</b></div>
@@ -123,10 +144,9 @@
               <div class="toolbar">
                 <span>收盘净浮盈亏</span><strong :class="tone(selected.close_net_pct)">{{ precise(selected.close_net_pct) }}</strong>
               </div>
-              <p>持仓后最高收盘净收益 {{ precise(selected.best_close_pct) }} · 已持有 {{ selected.held * 5 }} 分钟</p>
-              <el-progress :percentage="Math.round(selected.held * 100 / 12)" :show-text="false" :stroke-width="5" />
-              <p>若未触及止损或目标，{{ shortTime(selected.confirmed_at + 3600000) }} 到时退出。</p>
+              <p>持仓后最高收盘净收益 {{ precise(selected.best_close_pct) }}，触及止损或目标提前退出。</p>
             </div>
+            <strategy349-window :signal="selected" :timing="timing" :end="current.end" :zone="zone" />
             <div v-if="selected.evidence" class="holding evidence">
               <strong>形态形成时 · 仅供复核</strong>
               <p>15m ADX14 {{ selected.evidence.adx?.toFixed(2) ?? '—' }} · {{ regime }}</p>
@@ -135,8 +155,7 @@
               <p>相对前 20 根均量 {{ selected.evidence.volume_ratio?.toFixed(2) ?? '—' }} 倍 · {{ selected.evidence.level_match ? '符合缩量测试' : '未满足缩量测试' }}</p>
             </div>
             <p v-if="selected.confirmed_at">确认于 {{ stamp(selected.confirmed_at) }}</p>
-            <p v-if="selected.status === 'waiting'">等待 {{ shortTime(selected.formed_at + 900000) }} 前（含）收盘{{ selected.side === 'long' ? '高于' : '低于' }} {{ price(selected.trigger) }}。</p>
-            <p v-if="selected.net_pct != null">模拟净收益 {{ precise(selected.net_pct) }} · {{ shortTime(selected.exit_at) }} 结束</p>
+            <p v-if="selected.net_pct != null">模拟净收益 {{ precise(selected.net_pct) }} · 持有 {{ selected.held * timing.minutes }} 分钟 · {{ shortTime(selected.exit_at) }} 结束</p>
             <p v-else-if="!selected.blocked && selected.net_rr < 1" class="negative">目标净空间低于止损风险。</p>
           </template>
           <template v-else>
@@ -148,7 +167,7 @@
       </article>
     </template>
 
-    <template v-else>
+    <template v-else-if="tab !== 'paper'">
       <article class="panel">
         <div class="toolbar">
           <h2>{{ tab === 'study' ? '单合约入场研究' : '单合约回测' }}</h2>
@@ -162,17 +181,35 @@
             <el-button type="primary" :disabled="!testSymbol" :loading="testing" @click="runTest">{{ testing ? '校验历史行情中' : '开始回测' }}</el-button>
           </div>
         </div>
-        <p v-if="tab === 'study'">各实验固定使用“覆盖成本”和原版 60 分钟退出。研究结果不改变监控条件。</p>
+        <p v-if="tab === 'study'">以“覆盖成本”为对照。组合实验另设净空间与盈亏比门槛，动态退出实验可延至 {{ timing.holdMinutes * 2 }} 分钟。实验不改变监控条件。</p>
         <p>按 1 倍名义敞口复利模拟，各组内同币种不叠仓。单边手续费 0.05% + 滑点 0.02%，未计资金费。仅统计已结束交易。</p>
-        <p>形态形成后 3 根内收盘突破，下一根开盘模拟成交。同根双触按止损。退出实验仅用于回测，监控沿用原版 60 分钟。</p>
+        <p>三档用同一段 5 分钟行情独立回放，确认时限和持仓上限同时变化。同根双触按止损。历史回测的四种退出方式对比仅适用于原版 60 分钟。</p>
         <el-alert v-if="testError" :title="testError" type="error" :closable="false" />
       </article>
+      <p v-if="scan?.source === 'binance'">当前成交额仅用于选择合约。单合约历史回测未按过去每一刻的成交额筛选。</p>
       <template v-if="tab === 'study'">
-        <strategy349-entry-study v-if="result?.entry_study" :result="result" :zone="zone" />
+        <strategy349-entry-study v-if="result?.entry_study" :key="periodKey" :result="result" :zone="zone"
+          v-model:group="studyGroup" v-model:choice="studyChoice" />
         <el-alert v-else-if="result" type="warning" title="当前接口尚未提供入场研究，请确认后端版本" :closable="false" />
         <p v-else-if="!testing && !testError" class="notice">选择合约和区间，点击“开始回测”比较趋势强弱、关键价位、BTC 同向和 15 分钟主形态。</p>
       </template>
       <template v-else-if="result">
+        <article v-if="periodComparison.length > 1" class="panel">
+          <h2>持仓周期对比 <small>{{ strategyNames[experiment] }} · {{ modes[mode] }} · 固定退出</small></h2>
+          <el-table :data="periodComparison" row-key="code" highlight-current-row :current-row-key="periodKey"
+            @row-click="selectPeriod">
+            <el-table-column label="持仓上限" width="146" fixed>
+              <template #default="{ row }"><el-button link type="primary" @click.stop="selectPeriod(row)">{{ row.name }}</el-button></template>
+            </el-table-column>
+            <el-table-column label="确认时限" width="92"><template #default="{ row }">{{ row.wait }} 分钟</template></el-table-column>
+            <el-table-column prop="count" label="已结束" width="80" />
+            <el-table-column label="平均持有" width="104"><template #default="{ row }">{{ row.avg_minutes == null ? '—' : row.avg_minutes.toFixed(1) + ' 分' }}</template></el-table-column>
+            <el-table-column v-for="(name, key) in metrics" :key="key" :label="name" min-width="120">
+              <template #default="{ row }">{{ key === 'mean_pct' ? precise(row[key]) : percent(row[key]) }}</template>
+            </el-table-column>
+          </el-table>
+          <p>点击行切换监控和下方回测明细。各档独立判断入场及持仓冲突，未结束交易不计收益。</p>
+        </article>
         <article class="panel">
           <h2>独立回测对比 <small>{{ modes[mode] }} · {{ exitNames[exitRule] }}</small></h2>
           <p>原版 A/B/C、实验 D、实验 E 分别模拟，可能同时持仓，收益不可直接相加。点击行查看对应明细。</p>
@@ -184,7 +221,7 @@
             </el-table-column>
           </el-table>
         </article>
-        <article class="panel exit-panel">
+        <article v-if="periodKey === '60'" class="panel exit-panel">
           <h2>退出方式对比 <small>{{ strategyNames[experiment] }} · {{ modes[mode] }}</small></h2>
           <el-table :data="exitComparison" row-key="code" highlight-current-row :current-row-key="exitRule"
             @row-click="row => exitRule = row.code">
@@ -285,13 +322,17 @@
         <h3>实验 E · 突破回测</h3>
         <p>前 12 根区间高度不超过 3.5 ATR，突破收盘越过边界且成交量达到区间均量 1.5 倍。随后六根内首次回测，极值距边界不超过突破时的 0.35 ATR，收盘守住突破侧。目标为边界顺势延伸一个区间高度。</p>
         <h3>入场研究</h3>
+        <p>仅做多和仅做空分别在形态确认前分流。双向保留原组内去重，两侧独立回测的收益不能相加。</p>
+        <p>入场研究和模拟盘按形态形成时最近完整小时统计 16 个基准合约，至少 8 个 1H、4H 同涨且至多 4 个同跌视为上涨，下跌反之，其余为震荡。首次满足方向条件为启动，同向数量比上个小时少至少 2 个为减弱，其余为延续。</p>
         <p>仅用于比较。取形态形成时最近 150 根已收盘 15 分钟线计算 ADX14。强趋势顺势要求 ADX 至少为 25 且本币 1H、4H 同向，弱趋势要求 ADX 低于 20。BTC 联动仅用于其他合约，以同源 BTC 的 1H、4H 同向为准。</p>
         <p>缩量测试比较前 48 根 5 分钟线极值，距离不超过 0.5 ATR。做多收回前低之上，做空收回前高之下，成交量低于此前 20 根均量。15 分钟主形态只在完整 15 分钟线收盘后启动 5 分钟确认。</p>
         <h3>入场过滤</h3>
         <p>原始对照保留旧版。默认“覆盖成本”要求目标收益扣除入场和退出两端的手续费、滑点后大于零。依次检查形态突破位、确认收盘价和模拟入场开盘价，任一不满足就跳过，已过滤形态可单独复盘。</p>
         <p>“顺势 + 净盈亏比 ≥ 1”还要求形成时的 1H、4H 与形态方向一致，且目标净空间至少等于含成本的止损风险。各档独立模拟，过滤不占用持仓。触及目标按价格判断，胜负以扣费后收益判断。</p>
-        <h3>确认与退出</h3><p>A、C 目标取此前 24 根最高或最低价。止损放在信号极值外 0.1 ATR。后续 3 根收盘突破信号高低点才确认，提前触及止损或目标就取消。下一根开盘越过止损或目标则跳过。原版持有最多 12 根，同币种按确认顺序保留首笔。</p>
-        <h3>退出实验 · 仅限回测</h3>
+        <h3>形态有效期与持仓周期</h3>
+        <p>15 分钟实验档等 1 根、持有最多 3 根。原版 60 分钟等 3 根、持有最多 12 根。4 小时实验档等 6 根、持有最多 48 根。均按 5 分钟线计时。各档趋势评分、形态、止损和目标规则相同。</p>
+        <p>A、C 目标取此前 24 根最高或最低价。止损放在信号极值外 0.1 ATR。有效期内收盘突破才确认，最后一根也可确认。先触及止损或目标则取消。仅下一根开盘模拟入场，越过止损或目标则跳过。成交当根开始计时，到期按收盘价退出，同币种组内按确认顺序保留首笔。</p>
+        <h3>退出实验 · 仅限原版 60 分钟回测</h3>
         <p>延长盈利仓在持有第 11 根收盘后检查扣费浮盈，若为正，持仓上限延至 36 根，否则第 12 根按收盘退出。止损和目标仍有效。</p>
         <p>移动止损保留 12 根上限和原目标。收盘净浮盈达到初始止损风险后，止损跟随最有利的收盘价，距离为入场价与初始止损价之差。止损至少移至扣费保本价，只收紧，下一根开始生效。跳空穿过止损按不利开盘价模拟。</p>
         <p>趋势跟踪同时使用延长和移动止损，成交后取消固定目标。原目标仍参与形态确认、跳空和入场过滤。四种方式独立回放，仅统计区间内已结束的交易。</p>
@@ -306,8 +347,11 @@ import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useStore } from 'vuex'
 import { strategy349 } from '@/api'
 import { formatDateTime } from '@/utils/datetime'
+import { monitorTiming } from '@/utils/strategy349Trend.mjs'
 import Strategy349EntryStudy from '@/components/Strategy349EntryStudy.vue'
+import Strategy349Paper from '@/components/Strategy349Paper.vue'
 import Strategy349Trend from '@/components/Strategy349Trend.vue'
+import Strategy349Window from '@/components/Strategy349Window.vue'
 import Strategy349Chart from '@/components/Strategy349Chart.vue'
 
 const kinds = { A: '均线回踩', B: '背离反转', C: '二次回踩', D: '缩量回撤', E: '突破回测' }
@@ -326,8 +370,14 @@ const modeHints = {
 const reasons = { cost: '成本未覆盖', trend: '未顺势', ratio: '净盈亏比不足', missing: '趋势数据不足' }
 const stages = { trigger: '突破位', close: '确认收盘价', open: '模拟开盘价' }
 const mode = ref('cost')
+const side = ref('both')
+const studyGroup = ref('ABC')
+const studyChoice = ref('selective')
+const sideNames = { both: '双向', long: '仅做多', short: '仅做空' }
+const periodKey = ref('60')
+const periodNames = { '15': '15 分钟实验', '60': '60 分钟原版', '240': '4 小时实验' }
 const exitRule = ref('fixed')
-const exitNames = { fixed: '原版 60 分钟', extend: '延长盈利仓', protect: '移动止损', runner: '趋势跟踪' }
+const exitNames = computed(() => ({ fixed: periodNames[periodKey.value], extend: '延长盈利仓', protect: '移动止损', runner: '趋势跟踪' }))
 const exitHints = {
   fixed: '保留结构止损和固定目标，最多持有 12 根。与监控一致。',
   extend: '第 11 根收盘净浮盈为正时，最长持有 36 根。止损与目标不变。',
@@ -362,6 +412,25 @@ const showRules = ref(false)
 const loading = ref(false)
 const scanError = ref('')
 const scan = shallowRef(null)
+const history = shallowRef(null)
+const periodData = (data, key) => key === '60' ? data : data?.periods?.[key]
+function supportsPeriod(key) {
+  if (key === '60') return true
+  const live = scan.value
+  const test = history.value
+  if (live && (!live.timings?.[key] || live.markets.some(m => !m.periods?.[key]))) return false
+  if (test && !test.periods?.[key]?.timing) return false
+  return Boolean(live || test)
+}
+watch([scan, history], () => {
+  if (!supportsPeriod(periodKey.value)) periodKey.value = '60'
+}, { flush: 'sync' })
+const result = computed(() => {
+  const data = history.value
+  if (!data || periodKey.value === '60') return data
+  const { symbol, start, end, source } = data
+  return { symbol, start, end, source, ...periodData(data, periodKey.value) }
+})
 const scope = ref('active')
 const kind = ref('all')
 const alignmentFilter = ref('all')
@@ -369,13 +438,17 @@ const symbol = ref('')
 const chartSymbol = ref('')
 const selection = ref('')
 const now = ref(Date.now())
-const stale = computed(() => scan.value && now.value >= scan.value.end + 300000)
-const current = computed(() => stale.value ? null : scan.value)
+const timing = computed(() => monitorTiming(scan.value?.timings?.[periodKey.value] || result.value?.timing))
+const stale = computed(() => scan.value && now.value >= scan.value.end + timing.value.step)
+const current = computed(() => stale.value || (scan.value?.side || 'both') !== side.value ? null : scan.value)
 const available = computed(() => Boolean(current.value?.markets.length))
 const symbols = ref([])
-const rows = computed(() => (current.value?.markets || []).flatMap(m => (mode.value === 'base' ? m.signals : m.profiles[mode.value]).map(s => ({
-  ...s, close: m.close, key: [s.symbol, s.formed_at, s.side, s.kind].join('/')
-}))))
+const rows = computed(() => (current.value?.markets || []).flatMap(m => {
+  const data = periodData(m, periodKey.value)
+  return (mode.value === 'base' ? data.signals : data.profiles[mode.value]).map(s => ({
+    ...s, close: m.close, key: [s.symbol, s.formed_at, s.side, s.kind].join('/')
+  }))
+}))
 const count = state => available.value ? rows.value.filter(s => s.status === state).length : '—'
 const filtered = computed(() => rows.value.filter(s => {
   const filter = alignmentFilter.value
@@ -429,16 +502,39 @@ function select(row) { selection.value = row.key }
 const testing = ref(false)
 const testSymbol = ref('')
 const days = ref(7)
-const result = shallowRef(null)
+function selectPeriod(row) {
+  exitRule.value = 'fixed'
+  periodKey.value = row.code
+}
+watch(periodKey, () => {
+  exitRule.value = 'fixed'
+  selection.value = ''
+}, { flush: 'sync' })
 const sourceLabel = computed(() => sources[scan.value?.source] || (loading.value ? '正在获取行情源' : '行情源不可用'))
 const testError = ref('')
+watch(side, () => {
+  const rerun = tab.value !== 'scan' && Boolean(history.value)
+  selection.value = ''
+  history.value = null
+  testError.value = ''
+  refresh()
+  if (rerun) runTest()
+})
 function profile(key, rule = exitRule.value) {
   const dataset = rule === 'fixed' ? result.value : result.value.exits[rule]
   return key === 'base' ? dataset : dataset.profiles[key]
 }
 const groups = computed(() => Object.entries(profile(mode.value).groups).map(([code, data]) => ({ ...data, name: code + ' · ' + kinds[code] })))
-watch([days, testSymbol], () => { result.value = null; testError.value = '' }, { flush: 'sync' })
+watch([days, testSymbol], () => { history.value = null; testError.value = '' }, { flush: 'sync' })
 const experiment = ref('ABC')
+const periodComparison = computed(() => Object.entries(periodNames)
+  .filter(([code]) => code === '60' || supportsPeriod(code))
+  .map(([code, name]) => {
+    const data = periodData(history.value, code)
+    const profile = mode.value === 'base' ? data : data.profiles[mode.value]
+    const group = experiment.value === 'ABC' ? profile : profile.experiments[experiment.value]
+    return { code, name, wait: monitorTiming(data.timing).waitMinutes, ...group.total }
+  }))
 function groupReport(key, code, rule = exitRule.value) {
   const data = profile(key, rule)
   return code === 'ABC' ? data : data.experiments[code]
@@ -447,7 +543,7 @@ const entryKey = t => [t.symbol, t.kind, t.side, t.formed_at, t.confirmed_at, t.
 const exitComparison = computed(() => {
   const base = groupReport(mode.value, experiment.value, 'fixed')
   const netByEntry = new Map(base.trades.map(t => [entryKey(t), t.net_pct]))
-  return Object.entries(exitNames).map(([code, name]) => {
+  return Object.entries(exitNames.value).map(([code, name]) => {
     const data = groupReport(mode.value, experiment.value, code)
     let paired = 0
     let diff = 0
@@ -480,15 +576,16 @@ function openTest(s, code) {
 async function runTest() {
   if (testing.value || !testSymbol.value) return
   testing.value = true
-  result.value = null
+  history.value = null
   testError.value = ''
   try {
-    const data = await strategy349.backtest(testSymbol.value, days.value)
+    const data = await strategy349.backtest(testSymbol.value, days.value, side.value)
+    if ((data.side || 'both') !== side.value) throw new Error('回测方向不匹配')
     if (!data.exits?.extend || !data.exits?.protect || !data.exits?.runner) {
       testError.value = '当前接口尚未提供退出实验，请确认后端版本'
       return
     }
-    result.value = data
+    history.value = data
   } catch (e) {
     testError.value = e.response?.data?.detail || '回测请求失败，请稍后重试'
   } finally {
@@ -504,7 +601,8 @@ async function refresh() {
   lastAttempt = Date.now()
   scanError.value = ''
   try {
-    const data = await strategy349.scan()
+    const data = await strategy349.scan(side.value)
+    if ((data.side || 'both') !== side.value) throw new Error('监控方向不匹配')
     if (data.markets.some(m => !m.profiles?.cost || !m.profiles?.strict)) {
       scan.value = null
       scanError.value = '当前接口尚未提供入场过滤，请确认后端版本'
@@ -513,7 +611,7 @@ async function refresh() {
     symbols.value = data.symbols
     if (!data.symbols.includes(testSymbol.value)) testSymbol.value = data.symbols[0]
     if (!data.symbols.includes(symbol.value)) symbol.value = ''
-    if (data.updated !== scan.value?.updated || data.source !== scan.value?.source) scan.value = data
+    if (data.updated !== scan.value?.updated || data.source !== scan.value?.source || data.side !== scan.value?.side) scan.value = data
   } catch (e) {
     scan.value = null
     scanError.value = e.response?.data?.detail || '行情请求失败，请稍后刷新'

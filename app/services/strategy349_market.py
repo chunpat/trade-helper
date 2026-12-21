@@ -18,6 +18,7 @@ HOUR = 12 * STEP
 FOUR_HOURS = 4 * HOUR
 UTC_DAY = DAY * STEP
 INTERVALS = {
+    60_000: ("1m", "1m"),
     STEP: ("5m", "5m"),
     HOUR: ("1h", "1H"),
     FOUR_HOURS: ("4h", "4H"),
@@ -101,6 +102,8 @@ class CandleFeed:
         self._next_request = 0.0
         self._slots = asyncio.Semaphore(6)
         self._frames = {}
+        self._recent = {}
+        self._recent_locks = {}
 
     async def _page(self, client, symbol, end, count, step=STEP):
         async with self._slots:
@@ -144,6 +147,7 @@ class CandleFeed:
                         400,
                         403,
                         418,
+                        429,
                         451,
                     ):
                         raise
@@ -152,21 +156,41 @@ class CandleFeed:
                     await asyncio.sleep(1 + attempt)
 
     async def load(self, client, symbol: str, end: int, days: int) -> List[Candle]:
-        return await self._series(client, symbol, end, WARMUP + days * DAY, STEP)
+        count = WARMUP + days * DAY
+        if days != 1 or self.source != "binance":
+            return await self._series(client, symbol, end, count, STEP)
+        # 模拟盘和机会监控共用整段，后续每个收盘只增量取新 K 线。
+        async with self._recent_locks.setdefault(symbol, asyncio.Lock()):
+            bars = self._recent.get(symbol, [])
+            if bars:
+                missing = (end - bars[-1].time) // STEP - 1
+                if missing == 0:
+                    return bars
+                if 0 < missing < count:
+                    bars = bars[missing:] + await self._series(client, symbol, end, missing, STEP)
+                else:
+                    bars = []
+            if not bars:
+                bars = await self._series(client, symbol, end, count, STEP)
+            self._recent[symbol] = bars
+            return bars
+
+    async def minutes(self, client, symbol, start, end):
+        return await self._series(client, symbol, end, (end - start) // 60_000, 60_000)
 
     async def context(self, client, symbol, end, days):
         # 仅监控需要日线和完整的多周期评分。回测只取同向判定所需的 MA20 和 3 根斜率预热。
         async def frame(step):
             cutoff = end // step * step
-            key = (symbol, step)
-            if days == 1 and key in self._frames:
+            key = (symbol, step, days)
+            if days in (0, 1) and key in self._frames:
                 cached = self._frames[key]
                 if cached[-1].time + step == cutoff:
                     return cached
-            # 23 根计算均线与斜率，额外覆盖最多 36 根持仓、确认和突破回看。
-            count = 150 if days == 1 else 28 + days * UTC_DAY // step
+            # 23 根计算均线与斜率，另覆盖最长 96 根持仓、6 根确认和突破回看。
+            count = 150 if days == 1 else 35 + days * UTC_DAY // step
             bars = await self._series(client, symbol, cutoff, count, step)
-            if days == 1:
+            if days in (0, 1):
                 self._frames[key] = bars
             return bars
 
